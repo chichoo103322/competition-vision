@@ -10,19 +10,25 @@ ARM_STATES = ('NEED_ORIGIN', 'ZEROING', 'READY', 'PREPARING', 'WAIT_VISION',
 
 
 def arm_command_payload(route_id, point_index, work_id, command_id, opcode,
-                        z_deg=0, yaw_deg=0, reach_deg=0, reference_id=0, *, auto_load=False):
+                        z_deg=0, yaw_deg=0, reach_deg=0, reference_id=0, destination_slot=0, *,
+                        auto_load=False):
     values = [scaled(v, 100, 21474836, n) for v, n in
               zip((z_deg, yaw_deg, reach_deg), ('z_deg', 'yaw_deg', 'reach_deg'))]
     integer(opcode, 1, 10, 'opcode')
-    if opcode in (7, 8):
-        raise ValueError('tray place/reload opcodes require dedicated slot payload')
     if not isinstance(auto_load, bool) or (auto_load and opcode != 10):
         raise ValueError('auto_load requires ALIGN_PICK')
+    if opcode in (7, 8):
+        slot = integer(destination_slot, 1, 3, 'destination_slot')
+    else:
+        integer(destination_slot, 0, 0, 'destination_slot')
+        slot = int(auto_load) if opcode == 10 else 0
     integer(reference_id, 0, 0xffffffff, 'reference_id')
-    if opcode not in (2, 10) and any(values):
-        raise ValueError('only ALIGN/ALIGN_PICK accepts motor angles')
-    if opcode in (3, 4, 9) and not reference_id or opcode not in (3, 4, 9) and reference_id:
-        raise ValueError('PICK/GRIP_DONE/GRIP_ABORT require the last aligned command ID only')
+    if opcode not in (2, 7, 8, 10) and any(values):
+        raise ValueError('only ALIGN/TRAY_PLACE/TRAY_RELOAD_PICK/ALIGN_PICK accepts motor angles')
+    if opcode == 8 and any(values[1:]):
+        raise ValueError('TRAY_RELOAD_PICK accepts only z_deg')
+    if opcode in (3, 4, 8, 9) and not reference_id or opcode not in (3, 4, 8, 9) and reference_id:
+        raise ValueError('PICK/GRIP_DONE/TRAY_RELOAD_PICK/GRIP_ABORT require the last aligned command ID only')
     if opcode == 1:
         if route_id or point_index or work_id:
             raise ValueError('ZERO requires empty context; never zero automatically')
@@ -32,7 +38,6 @@ def arm_command_payload(route_id, point_index, work_id, command_id, opcode,
         integer(work_id, 102, 107, 'work_id')
         if opcode == 6 and (point_index != 0 or command_id != 1):
             raise ValueError('TEST_BEGIN requires point_index=0 and command_id=1')
-    slot = int(auto_load) if opcode == 10 else 0
     return struct.pack('<IHHIBBHiiiI', integer(route_id, 0, 0xffffffff, 'route_id'),
         integer(point_index, 0, 63, 'point_index'), integer(work_id, 0, 65535, 'work_id'),
         integer(command_id, 1, 0xffffffff, 'command_id'), opcode, slot, 0, *values, reference_id)

@@ -172,3 +172,18 @@ def test_align_pick_opcode_10_command_and_status_are_supported():
     body[16:24] = struct.pack('<BBBBHH', 8, 0, 255, 10, 29, 0)
     report = a.arm_status_payload(body)
     assert report['state_name'] == 'WAIT_GRIP' and report['opcode'] == 10
+
+
+def test_tray_place_and_reload_pick_opcodes_7_and_8_match_firmware():
+    place = a.arm_command_payload(9, 0, 103, 2, 7, -900.0, 12.5, -50.0, destination_slot=2)
+    assert len(place) == 32
+    assert struct.unpack('<IHHIBBHiiiI', place) == (9, 0, 103, 2, 7, 2, 0, -90000, 1250, -5000, 0)
+    reload_pick = a.arm_command_payload(9, 0, 103, 6, 8, -900.0, 0, 0, reference_id=5, destination_slot=2)
+    assert len(reload_pick) == 32
+    assert struct.unpack('<IHHIBBHiiiI', reload_pick) == (9, 0, 103, 6, 8, 2, 0, -90000, 0, 0, 5)
+    with pytest.raises(ValueError, match='destination_slot'):
+        a.arm_command_payload(9, 0, 103, 2, 7, -900.0, 0, 0, destination_slot=0)
+    with pytest.raises(ValueError, match='only z_deg'):
+        a.arm_command_payload(9, 0, 103, 6, 8, -900.0, 1.0, 0, reference_id=5, destination_slot=2)
+    with pytest.raises(ValueError, match='GRIP_ABORT'):
+        a.arm_command_payload(9, 0, 103, 6, 8, -900.0, 0, 0, reference_id=0, destination_slot=2)

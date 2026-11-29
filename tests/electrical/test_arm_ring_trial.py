@@ -101,15 +101,50 @@ class RingPlant(Plant):
         super().__init__()
         self.keys = False
         self.arm_events = []
+        self.arm_generation = 0
+        self.arm['opcode'] = 1
 
     def status(self):
         return dict(state_name='EMPTY', fault=0, chassis_fault=0)
 
     def arm_status(self):
         if self.now >= 100.2 and not self.keys:
-            self.arm_events.append(dict(self.arm, state_name='ZEROING', tick=100150))
+            self.arm_events.append(dict(self.arm, state_name='ZEROING', tick=100200))
+            self.arm_generation += 1
             self.keys = True
-        return dict(self.arm, tick=round(self.now*1000))
+        current = dict(self.arm, tick=round(self.now*1000))
+        self.arm_events.append(current)
+        self.arm_generation += 1
+        return current
+
+
+@pytest.mark.parametrize('key_pressed', [False, True])
+def test_key_wait_requires_new_origin_even_if_zeroing_was_too_short(
+        tmp_path, calibration_data, key_pressed):
+    plant = RingPlant()
+    plant.keys = True  # Do not synthesize a ZEROING report.
+    camera, config = calibration_data
+    calibration = FloorCalibration(config, camera, lower=False)
+    plant.arm_events.append(dict(plant.arm, state_name='ZEROING', tick=100010))
+    plant.arm_generation += 1
+    original_status = plant.arm_status
+
+    def status():
+        if key_pressed and .07 < plant.now-100 < .15:
+            plant.arm.update(state_name='NEED_ORIGIN', origins_valid=False)
+        elif plant.now-100 >= .15:
+            plant.arm.update(state_name='READY', origins_valid=True)
+        return original_status()
+
+    plant.arm_status = status
+    trial = RingTrial(plant, tmp_path, calibration, None, lower=False,
+                      clock=lambda: plant.now, sleep=plant.sleep)
+    if key_pressed:
+        trial.wait_key(timeout=.35)
+    else:
+        with pytest.raises(TimeoutError, match='新 KEY'):
+            trial.wait_key(timeout=.35)
+    assert plant.calls == []
 
 
 @pytest.mark.parametrize('is_lower', [False, True])
@@ -211,3 +246,130 @@ def test_calibration_only_tracks_previously_verified_unreadable_ring():
     rings[1]['position_id'] = None
     rings[1]['center_x'] = 475
     assert match_calibration_rings(rings, anchors) == {}
+
+
+class RealTrayRingPlant(RingPlant):
+    def __init__(self):
+        super().__init__()
+        self.arm.update(
+            state_name='READY_LEAVE',
+            origins_valid=True,
+            standalone_test_mode=True,
+            tray_enabled=True,
+            tray_uncertain=False,
+            grip_done_required=True,
+            tray_count=3,
+            destination_slot=0,
+            z_cdeg=0,
+            yaw_cdeg=0,
+            reach_cdeg=-19098,
+        )
+        self.placed_slots = []
+        self.reloaded_count = 0
+
+    def arm_status(self):
+        return dict(self.arm, tick=round(self.now * 1000))
+
+    def arm_test_begin(self, test_id, work_id):
+        assert self.arm['state_name'] in ('READY', 'READY_LEAVE')
+        self.calls.append(('test_begin', test_id, work_id))
+        self.arm.update(route_id=test_id, point_index=0, work_id=work_id,
+                        command_id=1, aligned_command_id=0, opcode=6,
+                        tray_count=3 if work_id in (103, 104) else self.arm['tray_count'],
+                        state_name='WAIT_VISION')
+
+    def arm_tray_place(self, route_id, point_index, work_id, command_id, slot, z_deg, yaw_deg, reach_deg):
+        assert self.arm['state_name'] in ('WAIT_VISION', 'PLACED')
+        assert self.arm['tray_count'] > 0
+        self.calls.append(('tray_place', slot, round(z_deg * 100), round(yaw_deg * 100), round(reach_deg * 100)))
+        self.placed_slots.append(slot)
+        self.arm.update(command_id=command_id, opcode=7, destination_slot=slot,
+                        tray_count=self.arm['tray_count'] - 1,
+                        z_cdeg=0, yaw_cdeg=0, reach_cdeg=-19098,
+                        state_name='PLACED')
+
+    def arm_align(self, route_id, point_index, work_id, command_id, z_deg, yaw_deg, reach_deg):
+        assert work_id == 102 or len(self.placed_slots) == 3, 'STM32 rejects CMD_ALIGN before all 3 items are placed'
+        self.calls.append(('align', work_id, round(z_deg * 100), round(yaw_deg * 100), round(reach_deg * 100)))
+        z, yaw, reach = round(z_deg * 100), round(yaw_deg * 100), round(reach_deg * 100)
+        self.arm.update(command_id=command_id, aligned_command_id=command_id, opcode=2,
+                        z_cdeg=z, yaw_cdeg=yaw, reach_cdeg=reach,
+                        target_z_cdeg=z, target_yaw_cdeg=yaw, target_reach_cdeg=reach,
+                        state_name='ALIGNED')
+
+    def arm_tray_reload_pick(self, route_id, point_index, work_id, command_id, slot, pick_z_deg, aligned_id):
+        assert self.arm['state_name'] == 'ALIGNED'
+        assert aligned_id == self.arm['aligned_command_id']
+        assert slot == self.placed_slots[self.reloaded_count]
+        z_cdeg = round(pick_z_deg * 100)
+        assert z_cdeg < self.arm['z_cdeg']
+        self.calls.append(('tray_reload_pick', slot, z_cdeg, aligned_id))
+        self.arm.update(command_id=command_id, opcode=8, destination_slot=slot,
+                        z_cdeg=z_cdeg, target_z_cdeg=z_cdeg, state_name='WAIT_GRIP')
+
+    def arm_grip_done(self, route_id, point_index, work_id, command_id, aligned_id):
+        assert self.arm['state_name'] == 'WAIT_GRIP'
+        assert aligned_id == self.arm['aligned_command_id']
+        self.reloaded_count += 1
+        self.calls.append(('grip_done', aligned_id))
+        self.arm.update(command_id=command_id, opcode=4,
+                        tray_count=self.arm['tray_count'] + 1,
+                        z_cdeg=0, yaw_cdeg=0, reach_cdeg=-19098,
+                        state_name='PICKED')
+
+    def arm_finish(self, route_id, point_index, work_id, command_id):
+        if work_id == 102:
+            assert self.arm['tray_count'] == 3
+        elif work_id == 103:
+            assert self.reloaded_count == 3 and self.arm['tray_count'] == 3
+        else:
+            assert len(self.placed_slots) == 3 and self.arm['tray_count'] == 0
+        self.calls.append(('finish', work_id))
+        self.arm.update(command_id=command_id, opcode=5,
+                        z_cdeg=0, yaw_cdeg=0, reach_cdeg=-19098,
+                        state_name='READY_LEAVE')
+
+
+@pytest.mark.parametrize('reload_after_place', [True, False])
+@pytest.mark.parametrize('start_state,start_count', [('READY_LEAVE', 3), ('READY', 0)])
+def test_real_tray_processing_places_and_optionally_reloads_from_ready_leave(
+        tmp_path, calibration_data, reload_after_place, start_state, start_count):
+    plant = RealTrayRingPlant()
+    plant.arm.update(state_name=start_state, tray_count=start_count,
+                     reach_cdeg=-19098 if start_state == 'READY_LEAVE' else 0)
+    camera, config = calibration_data
+    calibration = FloorCalibration(config, camera, lower=False)
+    # Visible from TRAY_PARK or ORIGIN: offsets inside calibrated patch
+    points = {1: np.array([425., 480.]), 2: np.array([640., 510.]), 3: np.array([860., 480.])}
+
+    class FastObs:
+        acquired_at = 0.
+        confirmation_frames = 3
+        jitter_px = {1: 0.2, 2: 0.3, 3: 0.1}
+
+        def observe(self, wanted, *, floor, health, **_):
+            health()
+            plant.now = max(floor + .06, plant.now)
+            self.acquired_at = plant.now
+            if len(wanted) == 3:
+                return points
+            # In close-up survey, return centered pixel [640, 360] (0 mm residual)
+            return {n: np.array([640., 360.]) for n in wanted}
+
+    trial = RingTrial(plant, tmp_path, calibration, FastObs(), lower=False,
+                      real_tray=True, place_z_cdeg=-90000, reload_z_cdeg=-92000,
+                      reload_after_place=reload_after_place,
+                      clock=lambda: plant.now, sleep=plant.sleep)
+    result = trial.run([2, 3, 1], 5678)
+    assert result['work_id'] == (103 if reload_after_place else 104)
+    assert result['order'] == [2, 3, 1]
+    assert [c[1] for c in plant.calls if c[0] == 'tray_place'] == [2, 3, 1]
+    assert all(c[2] == -90000 for c in plant.calls if c[0] == 'tray_place')
+    if reload_after_place:
+        assert [c[1] for c in plant.calls if c[0] == 'tray_reload_pick'] == [2, 3, 1]
+        assert all(c[2] == -92000 for c in plant.calls if c[0] == 'tray_reload_pick')
+        assert result['final_arm']['tray_count'] == 3
+    else:
+        assert not any(c[0] == 'tray_reload_pick' for c in plant.calls)
+        assert result['final_arm']['tray_count'] == 0
+    assert result['final_arm']['state_name'] == 'READY_LEAVE'

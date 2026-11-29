@@ -152,11 +152,12 @@ class ElectricalClient:
         raise ArmStatusMissing('fresh ARM status missing after two ACKs.' + detail)
 
     def arm_command(self, route_id, point_index, work_id, command_id, opcode,
-                    z_deg=0, yaw_deg=0, reach_deg=0, reference_id=0, *, auto_load=False):
+                    z_deg=0, yaw_deg=0, reach_deg=0, reference_id=0, destination_slot=0, *,
+                    auto_load=False):
         # Retries keep the exact frame/command_id; MCU deduplicates the last accepted command.
         return self._exchange(arm.ARM_COMMAND, arm.arm_command_payload(
             route_id, point_index, work_id, command_id, opcode,
-            z_deg, yaw_deg, reach_deg, reference_id, auto_load=auto_load))
+            z_deg, yaw_deg, reach_deg, reference_id, destination_slot, auto_load=auto_load))
 
     def arm_zero(self, command_id):
         """Explicit operator action after physically placing the manual origin. Never auto-called."""
@@ -185,6 +186,17 @@ class ElectricalClient:
     def arm_grip_abort(self, route_id, point_index, work_id, command_id, aligned_command_id):
         return self.arm_command(route_id, point_index, work_id, command_id, 9,
                                 reference_id=aligned_command_id)
+
+    def arm_tray_place(self, route_id, point_index, work_id, command_id, slot,
+                       z_deg, yaw_deg, reach_deg):
+        return self.arm_command(route_id, point_index, work_id, command_id, 7,
+                                z_deg, yaw_deg, reach_deg, destination_slot=slot)
+
+    def arm_tray_reload_pick(self, route_id, point_index, work_id, command_id, slot,
+                             pick_z_deg, aligned_command_id):
+        return self.arm_command(route_id, point_index, work_id, command_id, 8,
+                                z_deg=pick_z_deg, reference_id=aligned_command_id,
+                                destination_slot=slot)
 
     def arm_finish(self, route_id, point_index, work_id, command_id):
         return self.arm_command(route_id, point_index, work_id, command_id, 5)
