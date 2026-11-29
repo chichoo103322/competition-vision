@@ -2,6 +2,7 @@
 import argparse
 from collections import deque
 from contextlib import ExitStack
+import csv
 from dataclasses import asdict
 import fcntl
 import json
@@ -149,6 +150,8 @@ class FloorCalibration:
         yaw = math.degrees(math.atan2(point[1], point[0]))
         reach = np.linalg.norm(point)-self.radius
         if follow_controller:
+            # 电控伸缩轴上限恒为 0（最远原点），任意正值都会被 STM32 报 BAD_VALUE，统一钳位到 0。
+            reach = min(0., reach)
             return [0, round(yaw*300), round(reach/REACH_MM_PER_CDEG)]
         if local_correction:
             # A short correction near an end stop can still improve yaw.
@@ -273,7 +276,8 @@ class RingTrial(ArmTrial):
                  reload_z_cdeg=None, reload_after_place=True, align_tolerance_mm=None,
                  max_corrections=6, radial_offset_mm=0., tangent_offset_mm=0.,
                  yaw_offset_deg=0., ring_spacing_mm=0., survey_before_place=True,
-                 survey_tolerance_mm=1.5, save_snapshot=None, **timing):
+                 survey_tolerance_mm=1.5, reobserve_between_places=True,
+                 save_snapshot=None, **timing):
         super().__init__(client, output, TrialTuning(tolerance_px=2), **timing)
         self.calibration, self.observer, self.lower = calibration, observer, lower
         self.simulate_grip = simulate_grip
@@ -290,6 +294,7 @@ class RingTrial(ArmTrial):
         self.ring_spacing_mm = float(ring_spacing_mm)
         self.survey_before_place = bool(survey_before_place)
         self.survey_tolerance_mm = float(survey_tolerance_mm)
+        self.reobserve_between_places = bool(reobserve_between_places)
         self.save_snapshot = save_snapshot
         self.follow_controller = bool(self.real_tray or self.align_tolerance_mm is not None)
         if self.real_tray:
@@ -439,7 +444,7 @@ class RingTrial(ArmTrial):
         return picked
 
     def survey_rings_closed_loop(self, order, coarse_targets, test_id):
-        """在满盘 3 块状态下借 work_id=102 飞到每个环正上方做近景闭环精对准，再回 READY_LEAVE 进入放置。"""
+        """在满盘 3 块状态下借 work_id=102 飞到每个环正上方做与 ba99440 一致的近景闭环精对准，再回 READY_LEAVE 进入放置。"""
         self.context = test_id, 0, 102
         self.command = 1
         self.started = True
@@ -455,8 +460,8 @@ class RingTrial(ArmTrial):
             self.record('survey_approach_ring', position=position, target_cdeg=target)
             arm = self.align_to(target)
             final_offset = None
-            for attempt in range(4):
-                pts = self.observer.observe({position}, floor=self.clock() + .12,
+            for attempt in range(7):
+                pts = self.observer.observe({position}, floor=self.clock() + .15,
                                             health=self.observation_health, timeout=12)
                 arm = self.observation_health()
                 pixel = pts[position]
@@ -468,11 +473,16 @@ class RingTrial(ArmTrial):
                             residual_mm=[round(float(v), 2) for v in offset],
                             residual_norm_mm=round(err_mm, 2),
                             arm_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']])
-                if err_mm <= self.survey_tolerance_mm or attempt == 3:
+                if err_mm <= self.survey_tolerance_mm or attempt == 6:
                     break
-                delta_world = self.calibration.world_point([arm['yaw_cdeg'], arm['reach_cdeg']], offset)
+                # 严格沿用 ba99440 的小步微调（<=3 mm、<=0.9°），触发电控直动微调不回缩避让。
+                limited = offset * min(1., 3. / err_mm)
+                delta_world = self.calibration.world_point([arm['yaw_cdeg'], arm['reach_cdeg']], limited)
                 correction = self.calibration.target(delta_world, local_correction=True,
                                                      follow_controller=self.follow_controller)
+                if abs(correction[1] - arm['yaw_cdeg']) > 270:
+                    correction = [0, arm['yaw_cdeg'] + int(math.copysign(270, correction[1] - arm['yaw_cdeg'])),
+                                  correction[2]]
                 if correction == target:
                     break
                 target = correction
@@ -486,13 +496,122 @@ class RingTrial(ArmTrial):
             self.record('survey_ring_verified', position=position,
                         verified_target_cdeg=verified[position],
                         final_residual_mm=None if final_offset is None else [round(float(v), 2) for v in final_offset])
+            self.survey_residuals[position] = (
+                None if final_offset is None else [float(final_offset[0]), float(final_offset[1])]
+            )
         self.command += 1
         self.client.arm_finish(*self.context, self.command)
         self.wait_arm('READY_LEAVE', ('PARKING',), timeout=40)
         self.record('survey_completed', verified_targets_cdeg=verified)
         return verified
 
+    def save_coordinates_csv(self, order, points, init_targets, final_targets, *,
+                             use_survey, placed_items=None, append_history=False):
+        fieldnames = [
+            'timestamp', 'run_dir', 'order', 'mode', 'position',
+            'init_pixel_x', 'init_pixel_y',
+            'init_yaw_cdeg', 'init_reach_cdeg', 'init_yaw_deg', 'init_reach_mm',
+            'final_yaw_cdeg', 'final_reach_cdeg', 'final_yaw_deg', 'final_reach_mm',
+            'residual_radial_mm', 'residual_tangent_mm', 'residual_norm_mm',
+            'place_z_cdeg', 'reload_z_cdeg', 'reobserved_before_place',
+            'placed_ok', 'reloaded_ok',
+        ]
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
+        order_str = ''.join(str(n) for n in order)
+        mode = 'closed_loop_survey' if use_survey else 'open_loop'
+        placed_items = placed_items or {}
+        rows = []
+        for pos in order:
+            px = points[pos]
+            it = init_targets[pos]
+            ft = final_targets[pos]
+            res = self.survey_residuals.get(pos)
+            item = placed_items.get(pos, {})
+            rows.append(dict(
+                timestamp=stamp,
+                run_dir=self.output.name,
+                order=order_str,
+                mode=mode,
+                position=pos,
+                init_pixel_x=round(float(px[0]), 2),
+                init_pixel_y=round(float(px[1]), 2),
+                init_yaw_cdeg=int(it[1]),
+                init_reach_cdeg=int(it[2]),
+                init_yaw_deg=round(it[1] / 300, 3),
+                init_reach_mm=round(it[2] * REACH_MM_PER_CDEG, 2),
+                final_yaw_cdeg=int(ft[1]),
+                final_reach_cdeg=int(ft[2]),
+                final_yaw_deg=round(ft[1] / 300, 3),
+                final_reach_mm=round(ft[2] * REACH_MM_PER_CDEG, 2),
+                residual_radial_mm='' if res is None else round(res[0], 2),
+                residual_tangent_mm='' if res is None else round(res[1], 2),
+                residual_norm_mm='' if res is None else round(float(np.linalg.norm(res)), 2),
+                place_z_cdeg=self.place_z_cdeg,
+                reload_z_cdeg=self.reload_z_cdeg,
+                reobserved_before_place=bool(item.get('reobserved_before_place', False)),
+                placed_ok=bool(item.get('physical_place_completed', False)),
+                reloaded_ok=bool(item.get('reloaded', False)),
+            ))
+        run_csv = self.output / 'ring_coordinates.csv'
+        with run_csv.open('w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        history_csv = self.output.parent / 'ring_coordinates_history.csv'
+        if append_history:
+            write_header = not history_csv.exists() or history_csv.stat().st_size == 0
+            with history_csv.open('a', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                if write_header:
+                    writer.writeheader()
+                writer.writerows(rows)
+        self.record('coordinates_csv_saved', run_csv=str(run_csv),
+                    history_csv=str(history_csv) if append_history else None,
+                    rows=len(rows))
+        return run_csv, history_csv
+
+    def reobserve_next_ring(self, position, prev_world, prev_target, *,
+                            auto_scale=1.0, trim=None, yaw_trim_cdeg=0):
+        """每次放完回到 PLACED 后，按当前真实云台编码器重拍下一个目标环并重算坐标；超时或跳变自动兜底。"""
+        trim = np.zeros(2, dtype=float) if trim is None else trim
+
+        def placed_health():
+            arm = self.checked_arm()
+            if arm['state_name'] != 'PLACED' or arm['fault'] or abs(arm['z_cdeg']) > 2500:
+                raise RuntimeError(f'放置后未停稳在可拍照状态 (state={arm["state_name"]}, z_cdeg={arm["z_cdeg"]})')
+            return arm
+
+        try:
+            pts = self.observer.observe({position}, all_rings=False, floor=self.clock() + .15,
+                                        health=placed_health, timeout=2.5)
+            arm = placed_health()
+            offset = self.calibration.offset(pts[position], coarse=True, margin_mm=80.)
+            new_world = self.calibration.world_point(
+                [arm['yaw_cdeg'], arm['reach_cdeg']], offset * auto_scale + trim)
+            drift_mm = float(np.linalg.norm(new_world - prev_world))
+            if drift_mm > 35.0:
+                self.record('ring_reobserve_rejected', position=position,
+                            drift_mm=round(drift_mm, 2),
+                            placed_pose_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']],
+                            pixel=[round(float(v), 2) for v in pts[position]])
+                return prev_world, prev_target, False
+            t = self.calibration.target(new_world, follow_controller=self.follow_controller)
+            new_target = [t[0], t[1] + yaw_trim_cdeg, t[2]]
+            self.record('ring_reobserved_at_placed', position=position,
+                        placed_pose_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']],
+                        pixel=[round(float(v), 2) for v in pts[position]],
+                        old_target_cdeg=prev_target, new_target_cdeg=new_target,
+                        new_target_human=dict(yaw_deg=round(new_target[1] / 300, 2),
+                                              reach_mm=round(new_target[2] * REACH_MM_PER_CDEG, 2)),
+                        drift_mm=round(drift_mm, 2))
+            return new_world, new_target, True
+        except (TimeoutError, ValueError) as exc:
+            self.record('ring_reobserve_fallback', position=position, reason=str(exc),
+                        fallback_target_cdeg=prev_target)
+            return prev_world, prev_target, False
+
     def run_real_tray(self, order, test_id):
+        self.survey_residuals = {}
         initial = self.client.arm_status()
         if initial['state_name'] == 'NEED_ORIGIN' or not initial['origins_valid']:
             self.wait_key()
@@ -527,6 +646,7 @@ class RingTrial(ArmTrial):
         for n in order:
             t = self.calibration.target(world[n], follow_controller=self.follow_controller)
             targets[n] = [t[0], t[1] + yaw_trim_cdeg, t[2]]
+        init_targets = {n: list(targets[n]) for n in order}
         spacing_mm = {
             '1-2': round(float(np.linalg.norm(world[1] - world[2])), 2),
             '2-3': round(float(np.linalg.norm(world[2] - world[3])), 2),
@@ -553,6 +673,7 @@ class RingTrial(ArmTrial):
                     approach_targets_cdeg=targets,
                     approach_targets_human=target_summary,
                     closed_loop_survey=use_survey,
+                    reobserve_between_places=self.reobserve_between_places and not use_survey,
                     offset_trim=dict(radial_mm=self.radial_offset_mm,
                                      tangent_mm=self.tangent_offset_mm,
                                      yaw_deg=self.yaw_offset_deg),
@@ -564,6 +685,9 @@ class RingTrial(ArmTrial):
         if use_survey:
             targets = self.survey_rings_closed_loop(order, targets, test_id)
             place_test_id = test_id + 1
+        # 先落盘一次单次 CSV，即使中途停止也能保留对准坐标。
+        self.save_coordinates_csv(order, points, init_targets, targets,
+                                  use_survey=use_survey, append_history=False)
         self.context = place_test_id, 0, work_id
         self.command = 1
         self.started = True
@@ -573,26 +697,37 @@ class RingTrial(ArmTrial):
             raise RuntimeError(f'arm_test_begin 后电控托盘计数异常：期望 3，实际 {ready_arm.get("tray_count")}')
         tray_count = ready_arm['tray_count']
         placed_items = {}
-        for position in order:
-            placed = self.place_to_ring(position, targets[position], tray_count)
-            tray_count = placed['tray_count']
-            item = dict(position=position,
-                        center_px=points[position].tolist(),
-                        place_target_cdeg=[self.place_z_cdeg, targets[position][1], targets[position][2]],
-                        placed_tray_count=tray_count,
-                        reloaded=False,
-                        physical_place_completed=True)
-            self.results.append(item)
-            placed_items[position] = item
-        if self.reload_after_place:
-            for position in order:
-                picked = self.reload_from_ring(position, targets[position], tray_count)
-                tray_count = picked['tray_count']
-                placed_items[position].update(
-                    reloaded=True,
-                    reload_z_cdeg=self.reload_z_cdeg,
-                    reload_tray_count=tray_count,
-                )
+        try:
+            for idx, position in enumerate(order):
+                reobserved = False
+                if idx > 0 and self.reobserve_between_places and not use_survey:
+                    world[position], targets[position], reobserved = self.reobserve_next_ring(
+                        position, world[position], targets[position],
+                        auto_scale=auto_scale, trim=trim, yaw_trim_cdeg=yaw_trim_cdeg)
+                placed = self.place_to_ring(position, targets[position], tray_count)
+                tray_count = placed['tray_count']
+                item = dict(position=position,
+                            center_px=points[position].tolist(),
+                            place_target_cdeg=[self.place_z_cdeg, targets[position][1], targets[position][2]],
+                            placed_tray_count=tray_count,
+                            reobserved_before_place=reobserved,
+                            reloaded=False,
+                            physical_place_completed=True)
+                self.results.append(item)
+                placed_items[position] = item
+            if self.reload_after_place:
+                for position in order:
+                    picked = self.reload_from_ring(position, targets[position], tray_count)
+                    tray_count = picked['tray_count']
+                    placed_items[position].update(
+                        reloaded=True,
+                        reload_z_cdeg=self.reload_z_cdeg,
+                        reload_tray_count=tray_count,
+                    )
+        finally:
+            self.save_coordinates_csv(order, points, init_targets, targets,
+                                      use_survey=use_survey, placed_items=placed_items,
+                                      append_history=True)
         self.command += 1
         self.client.arm_finish(*self.context, self.command)
         final_arm = self.wait_arm('READY_LEAVE', ('PARKING',), timeout=40)
@@ -602,6 +737,8 @@ class RingTrial(ArmTrial):
         result = dict(mode='real_tray_processing' if self.reload_after_place else 'real_tray_storage',
                       work_id=work_id, order=order, positions=self.results,
                       reloaded=self.reload_after_place, physical_place_completed=True,
+                      coordinates_csv=str(self.output / 'ring_coordinates.csv'),
+                      history_csv=str(self.output.parent / 'ring_coordinates_history.csv'),
                       final_arm=final_arm)
         self.record('ring_sequence_completed', **result)
         return result
@@ -817,6 +954,7 @@ def run_live(args, order, config, calibration):
                                       ring_spacing_mm=args.ring_spacing_mm,
                                       survey_before_place=not args.no_survey,
                                       survey_tolerance_mm=args.survey_tolerance_mm,
+                                      reobserve_between_places=not args.no_reobserve_between_places,
                                       save_snapshot=save_ring_snapshot if args.real_tray else None)
                 try:
                     return trial.run(order, int(time.time()))
@@ -884,6 +1022,8 @@ def main():
                         help='关闭满盘放置前的近景闭环逐环精对准')
     parser.add_argument('--survey-tolerance-mm', type=float, default=1.5,
                         help='满盘放置前近景闭环精对准容差（默认 1.5 mm）')
+    parser.add_argument('--no-reobserve-between-places', action='store_true',
+                        help='关闭每次放完回到 PLACED 后重拍下一目标环并重算坐标')
     parser.add_argument('--fast', action='store_true',
                         help='启用 2 帧快速观测确认（--real-tray 默认已开启）')
     parser.add_argument('--align-tolerance-mm', type=float, default=None,

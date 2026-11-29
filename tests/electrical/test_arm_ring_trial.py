@@ -373,3 +373,44 @@ def test_real_tray_processing_places_and_optionally_reloads_from_ready_leave(
         assert not any(c[0] == 'tray_reload_pick' for c in plant.calls)
         assert result['final_arm']['tray_count'] == 0
     assert result['final_arm']['state_name'] == 'READY_LEAVE'
+
+
+def test_reobserve_between_places_updates_target_and_reuses_for_reload(tmp_path, calibration_data):
+    plant = RealTrayRingPlant()
+    plant.arm.update(state_name='READY', tray_count=0, reach_cdeg=0)
+    camera, config = calibration_data
+    calibration = FloorCalibration(config, camera, lower=False)
+    initial_points = {1: np.array([425., 480.]), 2: np.array([640., 510.]), 3: np.array([860., 480.])}
+
+    class ShiftingObs:
+        acquired_at = 0.
+        confirmation_frames = 3
+        jitter_px = {1: 0.2, 2: 0.2, 3: 0.2}
+
+        def observe(self, wanted, *, floor, health, **_):
+            arm = health()
+            plant.now = max(floor + .06, plant.now)
+            self.acquired_at = plant.now
+            if len(wanted) == 3:
+                return initial_points
+            # At PLACED (reach=-19098 = -60mm), ring appears shifted +300px in y (+60mm radial) plus +15px (+3mm) drift
+            pos = next(iter(wanted))
+            return {pos: initial_points[pos] + np.array([10., 315.])}
+
+    trial = RingTrial(plant, tmp_path, calibration, ShiftingObs(), lower=False,
+                      real_tray=True, place_z_cdeg=-127800, reload_after_place=True,
+                      reobserve_between_places=True,
+                      clock=lambda: plant.now, sleep=plant.sleep)
+    result = trial.run([2, 3, 1], 9999)
+    assert result['positions'][0]['reobserved_before_place'] is False
+    assert result['positions'][1]['reobserved_before_place'] is True
+    assert result['positions'][2]['reobserved_before_place'] is True
+    # Reload align poses must match the exact updated place poses for every position
+    place_poses = {c[1]: (c[3], c[4]) for c in plant.calls if c[0] == 'tray_place'}
+    reload_aligns = [(c[3], c[4]) for c in plant.calls if c[0] == 'align' and c[1] == 103]
+    assert reload_aligns == [place_poses[2], place_poses[3], place_poses[1]]
+    run_csv = tmp_path / 'ring_coordinates.csv'
+    history_csv = tmp_path.parent / 'ring_coordinates_history.csv'
+    assert run_csv.is_file() and history_csv.is_file()
+    lines = run_csv.read_text(encoding='utf-8').strip().splitlines()
+    assert len(lines) == 4 and lines[0].startswith('timestamp,run_dir,order,mode,position,')
