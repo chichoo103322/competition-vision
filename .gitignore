@@ -7,6 +7,7 @@
 !/config/chassis_test_profiles.example.json
 !/config/arm_alignment.example.json
 !/config/arm_ring_floor.example.json
+!/config/arm_ring_origin_model.json
 !/config/material_vision.example.yaml
 !/config/turntable_work.example.json
 /models/

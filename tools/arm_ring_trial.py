@@ -285,7 +285,7 @@ def tick_after(value, previous):
 
 class RingTrial(ArmTrial):
     def __init__(self, client, output, calibration, observer, *, lower, simulate_grip=False,
-                 reuse_ready_origin=False, real_tray=False, place_z_cdeg=DEFAULT_PLACE_Z_CDEG,
+                 reuse_ready_origin=False, assume_origin=False, real_tray=False, place_z_cdeg=DEFAULT_PLACE_Z_CDEG,
                  reload_z_cdeg=None, reload_after_place=True, align_tolerance_mm=None,
                  max_corrections=6, radial_offset_mm=0., tangent_offset_mm=0.,
                  yaw_offset_deg=0., ring_spacing_mm=0., survey_before_place=True,
@@ -295,6 +295,7 @@ class RingTrial(ArmTrial):
         self.calibration, self.observer, self.lower = calibration, observer, lower
         self.simulate_grip = simulate_grip
         self.reuse_ready_origin = reuse_ready_origin
+        self.assume_origin = bool(assume_origin)
         self.real_tray = bool(real_tray)
         self.place_z_cdeg = int(place_z_cdeg)
         self.reload_z_cdeg = int(place_z_cdeg if reload_z_cdeg is None else reload_z_cdeg)
@@ -312,10 +313,10 @@ class RingTrial(ArmTrial):
         self.save_snapshot = save_snapshot
         self.follow_controller = bool(self.real_tray or self.align_tolerance_mm is not None)
         if self.real_tray:
-            if self.place_z_cdeg >= 0:
-                raise ValueError('--place-z-cdeg 须为负数（向下行程）')
-            if self.reload_z_cdeg >= 0:
-                raise ValueError('--reload-z-cdeg 须为负数（向下行程）')
+            if self.place_z_cdeg >= 0 or self.place_z_cdeg < ARM_Z_MIN_CDEG:
+                raise ValueError(f'--place-z-cdeg 超出电控固件允许范围 [{ARM_Z_MIN_CDEG}, 0)，当前 {self.place_z_cdeg}')
+            if self.reload_z_cdeg >= 0 or self.reload_z_cdeg < ARM_Z_MIN_CDEG:
+                raise ValueError(f'--reload-z-cdeg 超出电控固件允许范围 [{ARM_Z_MIN_CDEG}, 0)，当前 {self.reload_z_cdeg}')
 
     def envelope(self, a):
         if self.follow_controller:
@@ -383,6 +384,34 @@ class RingTrial(ArmTrial):
             self.sleep(.08)
         raise TimeoutError('未收到新 KEY 对应的记录原点动作')
 
+    def confirm_origin_software(self, timeout=8.0):
+        """操作者显式选择免按键启动：默认当前云台已在原点，必要时自动退出残留测试态并下发 arm_zero(1) 确认原点。"""
+        arm = self.client.arm_status()
+        if not arm['standalone_test_mode']:
+            raise RuntimeError('当前电控是整车固件，需切换到独立云台测试固件')
+        if arm['state_name'] in ('READY', 'READY_LEAVE') and arm['origins_valid'] and not arm['fault']:
+            self.record('software_origin_reused', state=arm['state_name'],
+                        pose_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']])
+            return arm
+        if arm['state_name'] in ('WAIT_VISION', 'ALIGNED', 'PLACED', 'PICKED') and not arm['fault'] and abs(arm['z_cdeg']) <= 450:
+            self.record('software_origin_stopping_stale', state=arm['state_name'],
+                        pose_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']])
+            self.client.stop(0)
+            self.sleep(.15)
+            arm = self.client.arm_status()
+        self.record('software_origin_zeroing', state=arm['state_name'], origins_valid=arm['origins_valid'])
+        self.client.arm_zero(1)
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
+            arm = self.client.arm_status()
+            if arm['fault']:
+                raise RuntimeError(f'软件记录原点失败，电控故障 fault={arm["fault"]}')
+            if arm['state_name'] == 'READY' and arm['origins_valid']:
+                self.record('software_origin_confirmed', arm=arm)
+                return arm
+            self.sleep(.08)
+        raise TimeoutError(f'软件记录原点超时 (state={arm["state_name"]}, origins_valid={arm["origins_valid"]})')
+
     @staticmethod
     def _free_origin_context(arm):
         return arm['standalone_test_mode'] and not any(arm[k] for k in ('route_id', 'point_index', 'work_id'))
@@ -390,8 +419,9 @@ class RingTrial(ArmTrial):
     def origin_health(self):
         arm = self.client.arm_status()
         self.envelope(arm)
+        allowed_cmd = (0, 1) if self.assume_origin else (0,)
         if (arm['state_name'] != 'READY' or not arm['origins_valid']
-                or not arm['standalone_test_mode'] or arm['fault'] or arm['command_id'] != 0
+                or not arm['standalone_test_mode'] or arm['fault'] or arm['command_id'] not in allowed_cmd
                 or any(abs(arm[k]) > 50 for k in ('z_cdeg', 'yaw_cdeg', 'reach_cdeg'))):
             raise RuntimeError('新原点未就绪或云台已离开原点')
         chassis = self.client.status()
@@ -755,7 +785,10 @@ class RingTrial(ArmTrial):
     def run_real_tray(self, order, test_id):
         self.survey_residuals = {}
         initial = self.client.arm_status()
-        if initial['state_name'] == 'NEED_ORIGIN' or not initial['origins_valid']:
+        if self.assume_origin:
+            if initial['state_name'] not in ('READY', 'READY_LEAVE') or not initial['origins_valid']:
+                self.confirm_origin_software()
+        elif initial['state_name'] == 'NEED_ORIGIN' or not initial['origins_valid']:
             self.wait_key()
         start_arm = self.real_tray_origin_health()
         self.record('real_tray_ready', state=start_arm['state_name'],
@@ -990,6 +1023,9 @@ class RingTrial(ArmTrial):
         if self.reuse_ready_origin:
             self.origin_health()
             self.record('using_ready_origin')
+        elif self.assume_origin:
+            self.confirm_origin_software()
+            self.origin_health()
         else:
             self.wait_key()
         points = self.observer.observe({1, 2, 3}, all_rings=True, floor=self.clock(),
@@ -1134,6 +1170,7 @@ def run_live(args, order, config, calibration):
                     trial = RingTrial(client, args.output, calibration, observer,
                                       lower=args.lower, simulate_grip=args.simulate_grip,
                                       reuse_ready_origin=args.reuse_ready_origin,
+                                      assume_origin=args.assume_origin,
                                       real_tray=args.real_tray,
                                       place_z_cdeg=args.place_z_cdeg,
                                       reload_z_cdeg=args.reload_z_cdeg,
@@ -1230,6 +1267,8 @@ def main():
                         help='关闭每次放完回到 PLACED 后重拍下一目标环并重算坐标')
     parser.add_argument('--origin-model', type=Path,
                         help='原点一步到位运动学预测模型 JSON（配合 --real-tray 使用，从拍照原点直接计算放置目标并跳过近景巡检）')
+    parser.add_argument('--assume-origin', action='store_true',
+                        help='操作者已将云台摆在原点，免按 KEY 直接软件确认原点并开始运行')
     parser.add_argument('--fast', action='store_true',
                         help='启用 2 帧快速观测确认（--real-tray 默认已开启）')
     parser.add_argument('--align-tolerance-mm', type=float, default=None,

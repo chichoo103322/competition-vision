@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "model_type": "kinematic_affine",
+  "camera_source": "/dev/v4l/by-id/usb-Generic_USB_Camera_200901010001-video-index0",
+  "resolution": [
+    1280,
+    720
+  ],
+  "camera_flip": 0,
+  "camera_undistort": false,
+  "photo_z_cdeg": 0,
+  "place_z_cdeg": -127800,
+  "reference_pixel": [
+    648,
+    359
+  ],
+  "r0_mm": 238.75,
+  "y_lat_mm": 0.5,
+  "sim_a": -0.01050591979432477,
+  "sim_b": 0.39010379691331654,
+  "tx_mm": 385.22212237096596,
+  "ty_mm": -274.74437374834264,
+  "metadata": {
+    "fit_source": "12_real_runs_23_clean_drops_plus_shifted_r1_anchor_with_radial_k1",
+    "loro_all23_mean_mm": 2.03,
+    "loro_r2_mean_mm": 1.94,
+    "loro_r3_mean_mm": 2.11,
+    "loro_latest7_mean_mm": 1.43
+  },
+  "aff_xu": -0.025442287399306762,
+  "aff_xv": -0.36342775819628964,
+  "aff_yu": 0.4167798356303434,
+  "aff_yv": 0.0044304478106572225,
+  "radial_k1": -0.18
+}

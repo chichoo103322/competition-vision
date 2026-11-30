@@ -240,28 +240,75 @@ def _solve_similarity(samples, r0_mm, y_lat_mm):
     return weights, float(np.dot(residual, residual))
 
 
+def _solve_affine(samples, r0_mm, y_lat_mm):
+    count = len(samples)
+    design = np.zeros((count, 3), dtype=float)
+    rhs = np.zeros((count, 2), dtype=float)
+    for idx, sample in enumerate(samples):
+        u, v = sample['pixel']
+        wx, wy = forward_kinematics(sample['yaw_deg'], sample['reach_mm'], r0_mm, y_lat_mm)
+        design[idx] = [u, v, 1.0]
+        rhs[idx] = [wx, wy]
+    matrix, *_ = np.linalg.lstsq(design, rhs, rcond=None)  # shape (3, 2)
+    residual = design @ matrix - rhs
+    return matrix, float(np.sum(residual * residual))
+
+
 class OriginPlacementModel:
-    """Kinematic-similarity model mapping origin Z=0 ring pixels directly to 142 mm placement pose."""
+    """Kinematic similarity/affine model mapping origin Z=0 ring pixels directly to 142 mm placement pose."""
 
     model_type = 'kinematic_similarity'
+    SUPPORTED_TYPES = ('kinematic_similarity', 'kinematic_affine')
 
-    def __init__(self, *, r0_mm, y_lat_mm, sim_a, sim_b, tx_mm, ty_mm,
+    def __init__(self, *, r0_mm, y_lat_mm, tx_mm, ty_mm,
+                 sim_a=None, sim_b=None,
+                 aff_xu=None, aff_xv=None, aff_yu=None, aff_yv=None,
+                 radial_k1=0.0,
+                 model_type=None,
                  camera_source=None, resolution=None, camera_flip=0, camera_undistort=False,
                  photo_z_cdeg=0, place_z_cdeg=DEFAULT_PLACE_Z_CDEG,
                  reference_pixel=None, metadata=None):
         self.r0_mm = float(r0_mm)
         self.y_lat_mm = float(y_lat_mm)
-        self.sim_a = float(sim_a)
-        self.sim_b = float(sim_b)
         self.tx_mm = float(tx_mm)
         self.ty_mm = float(ty_mm)
-        if not all(math.isfinite(v) for v in (self.r0_mm, self.y_lat_mm, self.sim_a, self.sim_b, self.tx_mm, self.ty_mm)):
+        self.radial_k1 = float(radial_k1)
+        has_affine = all(v is not None for v in (aff_xu, aff_xv, aff_yu, aff_yv))
+        if model_type is None:
+            model_type = 'kinematic_affine' if has_affine else 'kinematic_similarity'
+        if model_type not in self.SUPPORTED_TYPES:
+            raise ValueError(f'不支持的原点预测模型类型: {model_type}')
+        self.model_type = model_type
+        if self.model_type == 'kinematic_affine':
+            if not has_affine:
+                raise ValueError('kinematic_affine 模型缺少 aff_xu/aff_xv/aff_yu/aff_yv 参数')
+            self.aff_xu = float(aff_xu)
+            self.aff_xv = float(aff_xv)
+            self.aff_yu = float(aff_yu)
+            self.aff_yv = float(aff_yv)
+            self.sim_a = 0.5 * (self.aff_xu + self.aff_yv)
+            self.sim_b = 0.5 * (self.aff_yu - self.aff_xv)
+        else:
+            if sim_a is None or sim_b is None:
+                raise ValueError('kinematic_similarity 模型缺少 sim_a/sim_b 参数')
+            self.sim_a = float(sim_a)
+            self.sim_b = float(sim_b)
+            self.aff_xu = self.sim_a
+            self.aff_xv = -self.sim_b
+            self.aff_yu = self.sim_b
+            self.aff_yv = self.sim_a
+        params = (self.r0_mm, self.y_lat_mm, self.aff_xu, self.aff_xv, self.aff_yu, self.aff_yv,
+                  self.tx_mm, self.ty_mm, self.radial_k1)
+        if not all(math.isfinite(v) for v in params):
             raise ValueError('原点预测模型参数包含无效数值')
         if not (150.0 <= self.r0_mm <= 380.0 and -60.0 <= self.y_lat_mm <= 60.0):
             raise ValueError(f'原点预测模型运动学参数越界 (r0={self.r0_mm}, y_lat={self.y_lat_mm})')
-        scale = math.hypot(self.sim_a, self.sim_b)
-        if not (0.05 <= scale <= 2.0):
-            raise ValueError(f'原点预测模型像素比例异常 (scale={scale:.4f})')
+        if not (-0.6 <= self.radial_k1 <= 0.6):
+            raise ValueError(f'原点预测模型径向畸变参数越界 (radial_k1={self.radial_k1})')
+        scale_u = math.hypot(self.aff_xu, self.aff_yu)
+        scale_v = math.hypot(self.aff_xv, self.aff_yv)
+        if not (0.05 <= scale_u <= 2.0 and 0.05 <= scale_v <= 2.0):
+            raise ValueError(f'原点预测模型像素比例异常 (scale_u={scale_u:.4f}, scale_v={scale_v:.4f})')
         self.camera_source = camera_source
         self.resolution = None if resolution is None else [int(resolution[0]), int(resolution[1])]
         self.camera_flip = int(camera_flip)
@@ -296,12 +343,56 @@ class OriginPlacementModel:
         weights, _ = _solve_similarity(samples, best_r0, best_ylat)
         floor_cfg = floor_config or {}
         return cls(
+            model_type='kinematic_similarity',
             r0_mm=best_r0,
             y_lat_mm=best_ylat,
             sim_a=float(weights[0]),
             sim_b=float(weights[1]),
             tx_mm=float(weights[2]),
             ty_mm=float(weights[3]),
+            camera_source=floor_cfg.get('camera_source'),
+            resolution=floor_cfg.get('resolution'),
+            camera_flip=floor_cfg.get('camera_flip', 0),
+            camera_undistort=floor_cfg.get('camera_undistort', False),
+            photo_z_cdeg=floor_cfg.get('photo_z_cdeg', 0),
+            place_z_cdeg=DEFAULT_PLACE_Z_CDEG,
+            reference_pixel=REFERENCE_PIXEL,
+            metadata=metadata,
+        )
+
+    @classmethod
+    def fit_affine(cls, samples, *, floor_config=None, metadata=None):
+        if len(samples) < 6:
+            raise ValueError(f'至少需要 6 个样本以拟合仿射原点预测模型，当前 {len(samples)}')
+        best_r0, best_ylat, best_loss = 255.0, -15.0, float('inf')
+        for r0 in np.linspace(220.0, 300.0, 17):
+            for y_lat in np.linspace(-35.0, 20.0, 12):
+                _, loss = _solve_affine(samples, float(r0), float(y_lat))
+                if loss < best_loss:
+                    best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
+        step_r0, step_ylat = 4.0, 4.0
+        for _ in range(5):
+            r0_grid = np.linspace(max(210.0, best_r0 - 2 * step_r0), min(310.0, best_r0 + 2 * step_r0), 9)
+            yl_grid = np.linspace(max(-40.0, best_ylat - 2 * step_ylat), min(25.0, best_ylat + 2 * step_ylat), 9)
+            for r0 in r0_grid:
+                for y_lat in yl_grid:
+                    _, loss = _solve_affine(samples, float(r0), float(y_lat))
+                    if loss < best_loss:
+                        best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
+            step_r0 *= 0.35
+            step_ylat *= 0.35
+        matrix, _ = _solve_affine(samples, best_r0, best_ylat)
+        floor_cfg = floor_config or {}
+        return cls(
+            model_type='kinematic_affine',
+            r0_mm=best_r0,
+            y_lat_mm=best_ylat,
+            aff_xu=float(matrix[0, 0]),
+            aff_xv=float(matrix[1, 0]),
+            aff_yu=float(matrix[0, 1]),
+            aff_yv=float(matrix[1, 1]),
+            tx_mm=float(matrix[2, 0]),
+            ty_mm=float(matrix[2, 1]),
             camera_source=floor_cfg.get('camera_source'),
             resolution=floor_cfg.get('resolution'),
             camera_flip=floor_cfg.get('camera_flip', 0),
@@ -322,10 +413,21 @@ class OriginPlacementModel:
         if self.photo_z_cdeg != 0:
             raise ValueError('原点预测模型要求拍照高度 photo_z_cdeg=0')
 
+    def _undistort_pixel(self, u, v):
+        if self.radial_k1 == 0.0:
+            return u, v
+        cx = float(self.resolution[0]) * 0.5 if self.resolution else 640.0
+        cy = float(self.resolution[1]) * 0.5 if self.resolution else 360.0
+        du = u - cx
+        dv = v - cy
+        r2 = (du * du + dv * dv) / (cx * cx)
+        factor = 1.0 + self.radial_k1 * r2
+        return cx + du * factor, cy + dv * factor
+
     def predict_world(self, pixel, horizontal_cdeg=(0, 0)):
-        u, v = float(pixel[0]), float(pixel[1])
-        wx_local = self.sim_a * u - self.sim_b * v + self.tx_mm
-        wy_local = self.sim_b * u + self.sim_a * v + self.ty_mm
+        u, v = self._undistort_pixel(float(pixel[0]), float(pixel[1]))
+        wx_local = self.aff_xu * u + self.aff_xv * v + self.tx_mm
+        wy_local = self.aff_yu * u + self.aff_yv * v + self.ty_mm
         yaw0_rad = math.radians(float(horizontal_cdeg[0]) / 300.0)
         reach0_mm = float(horizontal_cdeg[1]) * REACH_MM_PER_CDEG
         rx = wx_local + reach0_mm
@@ -359,7 +461,7 @@ class OriginPlacementModel:
         return [0, round(yaw_deg * 300), round(reach_mm / REACH_MM_PER_CDEG)]
 
     def to_dict(self):
-        return dict(
+        payload = dict(
             schema_version=1,
             model_type=self.model_type,
             camera_source=self.camera_source,
@@ -377,16 +479,33 @@ class OriginPlacementModel:
             ty_mm=self.ty_mm,
             metadata=self.metadata,
         )
+        if self.model_type == 'kinematic_affine':
+            payload.update(
+                aff_xu=self.aff_xu,
+                aff_xv=self.aff_xv,
+                aff_yu=self.aff_yu,
+                aff_yv=self.aff_yv,
+            )
+        if self.radial_k1 != 0.0:
+            payload['radial_k1'] = self.radial_k1
+        return payload
 
     @classmethod
     def from_dict(cls, data, camera=None):
-        if data.get('model_type') != cls.model_type:
-            raise ValueError(f'不支持的原点预测模型类型: {data.get("model_type")}')
+        mtype = data.get('model_type')
+        if mtype not in cls.SUPPORTED_TYPES:
+            raise ValueError(f'不支持的原点预测模型类型: {mtype}')
         model = cls(
+            model_type=mtype,
             r0_mm=data['r0_mm'],
             y_lat_mm=data['y_lat_mm'],
-            sim_a=data['sim_a'],
-            sim_b=data['sim_b'],
+            sim_a=data.get('sim_a'),
+            sim_b=data.get('sim_b'),
+            aff_xu=data.get('aff_xu'),
+            aff_xv=data.get('aff_xv'),
+            aff_yu=data.get('aff_yu'),
+            aff_yv=data.get('aff_yv'),
+            radial_k1=data.get('radial_k1', 0.0),
             tx_mm=data['tx_mm'],
             ty_mm=data['ty_mm'],
             camera_source=data.get('camera_source'),
