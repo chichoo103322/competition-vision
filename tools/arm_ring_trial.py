@@ -399,8 +399,12 @@ class RingTrial(ArmTrial):
             self.client.stop(0)
             self.sleep(.15)
             arm = self.client.arm_status()
-        self.record('software_origin_zeroing', state=arm['state_name'], origins_valid=arm['origins_valid'])
-        self.client.arm_zero(1)
+        zero_cmd_id = max(1, int(self.clock() * 10) & 0x7fffffff)
+        if zero_cmd_id == arm.get('command_id'):
+            zero_cmd_id += 1
+        self.record('software_origin_zeroing', state=arm['state_name'], origins_valid=arm['origins_valid'],
+                    command_id=zero_cmd_id)
+        self.client.arm_zero(zero_cmd_id)
         deadline = self.clock() + timeout
         while self.clock() < deadline:
             arm = self.client.arm_status()
@@ -419,9 +423,9 @@ class RingTrial(ArmTrial):
     def origin_health(self):
         arm = self.client.arm_status()
         self.envelope(arm)
-        allowed_cmd = (0, 1) if self.assume_origin else (0,)
+        cmd_ok = (arm['command_id'] >= 0) if self.assume_origin else (arm['command_id'] == 0)
         if (arm['state_name'] != 'READY' or not arm['origins_valid']
-                or not arm['standalone_test_mode'] or arm['fault'] or arm['command_id'] not in allowed_cmd
+                or not arm['standalone_test_mode'] or arm['fault'] or not cmd_ok
                 or any(abs(arm[k]) > 50 for k in ('z_cdeg', 'yaw_cdeg', 'reach_cdeg'))):
             raise RuntimeError('新原点未就绪或云台已离开原点')
         chassis = self.client.status()
