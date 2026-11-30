@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import cv2
@@ -7,6 +8,8 @@ import pytest
 from tools.arm_ring_trial import (
     FloorCalibration, RingObserver, RingTrial, match_calibration_rings, placement_order,
 )
+from tools.arm_ring_label import RingLabelTrial
+from tools.arm_ring_height_probe import RingHeightProbe, SequentialRingHeightProbe
 from pi_vision.placement_rings import PlacementRings
 from test_arm_three_color_trial import Plant
 
@@ -183,6 +186,137 @@ def test_three_ring_trial_checks_reachable_starts_on_fresh_key_and_returns(
                for item in result['positions'])
     assert sum(c[0]=='align' and c[-3:]==(0,0,0) for c in plant.calls) == 3
     assert all(np.linalg.norm(item['residual_mm']) <= 1 for item in result['positions'])
+
+
+@pytest.mark.parametrize('max_corrections,height_probe', [(0, False), (6, False), (6, True)])
+def test_ring_label_uses_fresh_key_and_measures_before_and_after_correction(
+        tmp_path, calibration_data, max_corrections, height_probe):
+    class TrayPlant(RingPlant):
+        transient_origin_overshoot = False
+        transient_lift_overshoot = False
+
+        def arm_align(self, route, point, work, cmd, z, yaw, reach):
+            if self.arm['reach_cdeg'] < -19098:
+                assert round(yaw * 100) == self.arm['yaw_cdeg']
+            self.transient_origin_overshoot = (z, yaw, reach) == (0, 0, 0)
+            self.transient_lift_overshoot = z == 0 and self.arm['z_cdeg'] == -127800
+            return super().arm_align(route, point, work, cmd, z, yaw, reach)
+
+        def arm_status(self):
+            arm = super().arm_status()
+            if self.transient_origin_overshoot:
+                self.transient_origin_overshoot = False
+                return dict(arm, state_name='ALIGNING', active_axis=1, reach_cdeg=158)
+            if self.transient_lift_overshoot:
+                self.transient_lift_overshoot = False
+                return dict(arm, state_name='ALIGNING', active_axis=0, z_cdeg=190)
+            return arm
+
+    plant = TrayPlant()
+    plant.arm['tray_enabled'] = True
+    camera, config = calibration_data
+    config['max_retraction_mm'] = 120
+    calibration = FloorCalibration(config, camera, lower=False)
+    pixels = {1: np.array([425., 175.]), 2: np.array([655., 20.]), 3: np.array([860., 175.])}
+    bias = np.array([2., 1.])
+    world = {n: calibration.world_point([0, 0], calibration.offset(p, coarse=True, margin_mm=80.)) + bias
+             for n, p in pixels.items()}
+
+    class Observation:
+        identity = ('simulated', 5)
+        sequence = 0
+        confirmation_frames = 4
+        jitter_px = {}
+
+        def observe(self, wanted, *, floor, health, **_):
+            arm = health()
+            assert plant.keys
+            plant.now = floor + .25
+            self.acquired_at = plant.now
+            self.sequence += 1
+            if len(wanted) == 3:
+                assert plant.calls == []
+                return pixels
+            angle = np.deg2rad(arm['yaw_cdeg'] / 300)
+            c, s = np.cos(angle), np.sin(angle)
+            rotation_back = np.array([[c, s], [-s, c]])
+            radius = calibration.world_point([0, arm['reach_cdeg']], [0, 0])
+            return {n: (rotation_back @ world[n] - radius)[::-1] * 5 + [640, 360]
+                    for n in wanted}
+
+    def get_frame(epoch, seq):
+        assert epoch == 5
+        return np.full((720, 1280, 3), seq, dtype=np.uint8)
+
+    options = dict(get_frame=get_frame, max_corrections=max_corrections, clock=lambda: plant.now,
+                   sleep=plant.sleep)
+    trial_type = RingLabelTrial
+    if height_probe:
+        trial_type = RingHeightProbe
+        jpeg = cv2.imencode('.jpg', np.zeros((8, 8, 3), np.uint8))[1].tobytes()
+        options['get_preview_frame'] = lambda: (jpeg, round(plant.now * 1000), plant.now)
+    result = trial_type(plant, tmp_path, calibration, Observation(), **options).run([2, 3, 1], 1234)
+    assert plant.calls[0] == ('begin', 1234, 102)
+    if height_probe:
+        label, = result['positions']
+        assert label['position'] == 2 and label['status'] == 'placement_height_captured'
+        drop, = [call for call in plant.calls if call[0] == 'align' and call[-3] != 0]
+        assert drop[-3] == -1278
+        lift = plant.calls[plant.calls.index(drop) + 1]
+        assert lift[-3:] == (0, *drop[-2:])
+        assert len(label['placement_frames']) == 3
+        assert all((tmp_path / frame['image']).read_bytes() == jpeg
+                   and frame['arm_cdeg'][0] == -127800 for frame in label['placement_frames'])
+        assert result['usable_for_fit'] == 0
+        assert plant.calls[-1][-3:] == (0, 0, 0)
+        return
+    assert all(call[0] == 'align' and call[-3] == 0 for call in plant.calls[1:])
+    assert any(call[-1] == -190.98 for call in plant.calls[1:])
+    assert sum(call[-3:] == (0, 0, 0) for call in plant.calls[1:]) == 3
+    assert (tmp_path / 'events.jsonl').read_text().count('ring_label_origin_settling') == 3
+    assert result['measured_positions'] == 3
+    assert result['usable_for_fit'] == (3 if max_corrections else 0)
+    assert [row['position'] for row in result['positions']] == [2, 3, 1]
+    assert cv2.imread(str(tmp_path / 'origin.png'))[0, 0, 0] == 1
+    for row in result['positions']:
+        assert row['origin_to_close_world_delta_mm'] == pytest.approx(bias)
+        assert row['first']['residual_mm'] > 2
+        assert (row['final']['residual_mm'] <= 1) == bool(max_corrections)
+        frame = row['first']['frame']
+        assert cv2.imread(str(tmp_path / frame['image']))[0, 0, 0] == frame['source_sequence']
+
+
+def test_sequential_low_probe_observes_only_next_ring_at_returned_origin(tmp_path, calibration_data):
+    camera, config = calibration_data
+    calibration = FloorCalibration(config, camera, lower=False)
+    plant = RingPlant()
+    observed = []
+    pixels = {1: np.array([425., 175.]), 2: np.array([640., 225.]), 3: np.array([860., 175.])}
+
+    class SequenceProbe(SequentialRingHeightProbe):
+        def sample(self, wanted, name, health, **_):
+            arm = health()
+            assert plant.keys
+            position, = wanted
+            observed.append((position, name, plant.calls[-1] if plant.calls else None))
+            return {position: pixels[position]}, arm, {'acquired_monotonic_s': self.clock()}
+
+        def capture_ring(self, position, target, predicted_world, max_origin_delta_mm):
+            self.align_to(target)
+            return {'status': 'placement_reference_aligned'}
+
+    trial = SequenceProbe(plant, tmp_path, calibration, SimpleNamespace(size=(1280, 720)),
+                          get_frame=None, get_preview_frame=None, reference_pixel=[648, 359],
+                          clock=lambda: plant.now, sleep=plant.sleep,
+                          task_code='123+231+123+132', station='batch1')
+    output = trial.run([2, 3, 1], 1234)
+    assert output['completed']
+    assert [item[:2] for item in observed] == [(2, 'origin_ring_2.png'), (3, 'origin_ring_3.png'),
+                                              (1, 'origin_ring_1.png')]
+    assert observed[0][2] is None
+    assert all(item[2][0] == 'align' and item[2][-3:] == (0, 0, 0) for item in observed[1:])
+    events = [json.loads(line) for line in (tmp_path / 'events.jsonl').read_text().splitlines()]
+    assert [list(e['predictions']) for e in events if e['event'] == 'ring_label_origin'] == [['2'], ['3'], ['1']]
 
 
 def test_observer_rejects_duplicate_id_and_old_frame():
@@ -414,3 +548,95 @@ def test_reobserve_between_places_updates_target_and_reuses_for_reload(tmp_path,
     assert run_csv.is_file() and history_csv.is_file()
     lines = run_csv.read_text(encoding='utf-8').strip().splitlines()
     assert len(lines) == 4 and lines[0].startswith('timestamp,run_dir,order,mode,position,')
+
+
+def test_origin_placement_model_fit_and_roundtrip(tmp_path, calibration_data):
+    from tools.arm_ring_predict import OriginPlacementModel, forward_kinematics, inverse_kinematics, load_origin_model
+
+    camera, config = calibration_data
+    true_r0, true_ylat = 260.5, -10.1
+    true_a, true_b, true_tx, true_ty = -0.0087, 0.4195, 426.1, -273.6
+    pixels = [
+        (273.0, 598.0), (305.0, 572.0), (652.0, 593.0),
+        (680.0, 582.0), (1040.0, 569.0), (1058.0, 590.0),
+    ]
+    samples = []
+    for idx, (u, v) in enumerate(pixels):
+        wx = true_a * u - true_b * v + true_tx
+        wy = true_b * u + true_a * v + true_ty
+        yaw_deg, reach_mm = inverse_kinematics(wx, wy, true_r0, true_ylat)
+        samples.append(dict(run=f'r{idx}', ring=(idx % 3) + 1, accepted=True,
+                            pixel=[u, v], yaw_deg=yaw_deg, reach_mm=reach_mm))
+
+    model = OriginPlacementModel.fit(samples, floor_config=config)
+    for sample in samples:
+        pyaw, preach = model.predict_horizontal(sample['pixel'])
+        err = np.linalg.norm(
+            forward_kinematics(pyaw, preach, 230.0) - forward_kinematics(sample['yaw_deg'], sample['reach_mm'], 230.0)
+        )
+        assert err < 0.05
+
+    model_path = tmp_path / 'origin_model.json'
+    model_path.write_text(json.dumps(model.to_dict()), encoding='utf-8')
+    loaded = load_origin_model(model_path, camera=camera)
+    assert loaded.predict_target(pixels[0]) == model.predict_target(pixels[0])
+
+    bad_camera = SimpleNamespace(source='/dev/other', width=camera.width, height=camera.height,
+                                 flip=camera.flip, undistort=camera.undistort)
+    with pytest.raises(ValueError, match='相机设备不匹配'):
+        load_origin_model(model_path, camera=bad_camera)
+
+
+def test_real_tray_with_origin_model_skips_survey_and_uses_model_targets(tmp_path, calibration_data):
+    from tools.arm_ring_predict import OriginPlacementModel
+
+    camera, config = calibration_data
+    calibration = FloorCalibration(config, camera, lower=False)
+    model = OriginPlacementModel(
+        r0_mm=260.5, y_lat_mm=-10.1,
+        sim_a=-0.0087, sim_b=0.4195, tx_mm=426.1, ty_mm=-273.6,
+        camera_source=camera.source, resolution=[camera.width, camera.height],
+        camera_flip=camera.flip, camera_undistort=camera.undistort,
+    )
+    points = {1: np.array([273.15, 598.58]), 2: np.array([660.94, 593.00]), 3: np.array([1040.43, 568.50])}
+
+    plant = RealTrayRingPlant()
+    plant.arm.update(state_name='READY', tray_count=0, z_cdeg=0, yaw_cdeg=0, reach_cdeg=0)
+    observe_calls = []
+
+    class SequentialRingObs:
+        acquired_at = 0.
+        confirmation_frames = 3
+        jitter_px = {1: 0.2, 2: 0.2, 3: 0.2}
+
+        def observe(self, wanted, *, floor, health, **_):
+            observe_calls.append(set(wanted))
+            health()
+            plant.now = max(floor + .06, plant.now)
+            self.acquired_at = plant.now
+            pos = next(iter(wanted))
+            return {pos: points[pos]}
+
+    trial = RingTrial(plant, tmp_path, calibration, SequentialRingObs(), lower=False,
+                      real_tray=True, place_z_cdeg=-127800, reload_after_place=True,
+                      survey_before_place=True, reobserve_between_places=True,
+                      origin_model=model,
+                      clock=lambda: plant.now, sleep=plant.sleep)
+    result = trial.run([2, 3, 1], 7777)
+    assert observe_calls == [{2}, {3}, {1}]
+    assert result['origin_model_used'] is True
+    assert result['sequential_per_ring'] is True
+    assert [p['reobserved_before_place'] for p in result['positions']] == [False, True, True]
+    expected = {
+        2: tuple(model.predict_target(points[2], horizontal_cdeg=(0, 0), calibration=calibration)[1:]),
+        3: tuple(model.predict_target(points[3], horizontal_cdeg=(0, -19098), calibration=calibration)[1:]),
+        1: tuple(model.predict_target(points[1], horizontal_cdeg=(0, -19098), calibration=calibration)[1:]),
+    }
+    place_poses = {c[1]: (c[3], c[4]) for c in plant.calls if c[0] == 'tray_place'}
+    assert place_poses == expected
+    reload_aligns = [(c[3], c[4]) for c in plant.calls if c[0] == 'align' and c[1] == 103]
+    assert reload_aligns == [expected[2], expected[3], expected[1]]
+    csv_text = (tmp_path / 'ring_coordinates.csv').read_text(encoding='utf-8')
+    assert ',origin_model,' in csv_text
+
+

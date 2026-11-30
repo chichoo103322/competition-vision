@@ -70,6 +70,22 @@ class StreamValidityTests(unittest.TestCase):
             self.stream._raw_sequence, self.stream._raw_acquired_at,
             self.stream._raw_wall_time, self.stream._qr_generation, self.stream._capture_epoch, error)
 
+    def test_retained_ring_image_matches_detection_sequence_and_epoch(self):
+        self.stream = FrameStreamer(self.camera, self.pipeline, enable_qr=False, retain_ring_frames=True)
+        self.addCleanup(self.stream._executor.shutdown, wait=False, cancel_futures=True)
+        self.capture()
+        for value in (17, 42):
+            self.capture()
+            frame = np.full((40, 60, 3), value, np.uint8)
+            self.stream._finish_detection('rings', [], self.stream._raw_sequence, self.now,
+                                          1000 + self.now, 0, 0, source_frame=frame)
+        retained = self.stream.get_ring_frame(0, 2)
+        self.assertTrue(np.all(retained == 17))
+        retained[:] = 0
+        self.assertTrue(np.all(self.stream.get_ring_frame(0, 2) == 17))
+        self.assertIsNone(self.stream.get_ring_frame(0, 4))
+        self.assertIsNone(self.stream.get_ring_frame(1, 2))
+
     def test_timestamps_frame_id_and_empty_success(self):
         self.publish()
         state = self.stream.get_state()

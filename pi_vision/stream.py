@@ -95,6 +95,7 @@ class FrameStreamer:
         preview_enabled: bool = True,
         material_target_window=None,
         material_search_color=None,
+        retain_ring_frames=False,
     ) -> None:
         for name, value in (('capture_timeout', capture_timeout), ('result_timeout', result_timeout), ('qr_timeout', qr_timeout), ('preview_timeout', preview_timeout)):
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
@@ -107,6 +108,7 @@ class FrameStreamer:
         self.material_search_color = material_search_color
         self._rim_view_hint = None
         self._material_sample_frames = deque(maxlen=3)
+        self._ring_sample_frames = deque(maxlen=5) if retain_ring_frames else None
         self.capture_timeout = capture_timeout
         self.result_timeout = result_timeout
         self.qr_timeout = qr_timeout
@@ -229,6 +231,15 @@ class FrameStreamer:
     def get_jpeg(self):
         """返回最新一帧的 JPEG 字节，没有帧时返回 None。"""
         return self.get_preview_frame()[0]
+
+    def get_ring_frame(self, epoch, sequence):
+        """Return the original frame used by that ring observation, if retained."""
+        with self._lock:
+            if self._ring_sample_frames is not None and epoch == self._capture_epoch:
+                for frame_epoch, frame_sequence, frame in self._ring_sample_frames:
+                    if (frame_epoch, frame_sequence) == (epoch, sequence):
+                        return frame.copy()
+        return None
 
     def get_preview_frame(self):
         """原子返回 JPEG 与采集信息，HTTP 客户端用序号跳过重复帧。"""
@@ -820,6 +831,8 @@ class FrameStreamer:
                         self._rotation_state = '视觉结果无效' if error else '未检测到物料'
             elif kind == 'rings':
                 self._latest_rings = list(effective)
+                if self._ring_sample_frames is not None and source_frame is not None and not error:
+                    self._ring_sample_frames.append((epoch, source, source_frame))
             elif kind == 'qr':
                 self._qr_live = None
                 if self._latest_qr is None:

@@ -4,6 +4,10 @@ from dataclasses import dataclass
 import math
 
 
+class RingObservationTimeout(TimeoutError):
+    """A fresh ring confirmation window could not be completed."""
+
+
 def age_ms(now, acquired_at, sequence):
     if not sequence or not math.isfinite(acquired_at) or not 0 <= acquired_at <= now:
         return None

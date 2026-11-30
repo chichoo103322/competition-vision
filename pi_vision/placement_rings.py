@@ -11,8 +11,9 @@ from .position_digits import DigitReader, NumberedRing, normalize
 
 
 class PlacementRings:
-    def __init__(self, resolution):
+    def __init__(self, resolution, *, allow_partial_edge=False):
         self.resolution = tuple(resolution)
+        self.allow_partial_edge = allow_partial_edge
         # Hough only proposes a location. A shadow can hide a layer or fail
         # the center brightness check while several visible arcs still fit.
         self.detector = RingDetector(min_rings_per_cluster=1, hollow_check=False,
@@ -44,7 +45,7 @@ class PlacementRings:
         edges = cv2.Canny(gray, 45, 130)
         result = []
         for ring in self.detector.detect(frame):
-            refined = fit_ring_center(edges, ring)
+            refined = fit_ring_center(edges, ring, allow_partial_edge=self.allow_partial_edge)
             if refined is None:
                 continue
             x, y, inner_radius = refined
@@ -90,11 +91,12 @@ def read_inner_digit(reader, gray, ring, inner_radius):
     return upright
 
 
-def fit_ring_center(edges, ring):
+def fit_ring_center(edges, ring, *, allow_partial_edge=False):
     """Reject disagreement between rings rather than using a coarse center."""
     x, y, radius = ring.center_x, ring.center_y, ring.radius
     h, w = edges.shape
-    if radius < 15 or min(x, y, w-1-x, h-1-y) < radius*1.34:
+    edge_margin = .82 if allow_partial_edge else 1.34
+    if radius < 15 or min(x, y, w-1-x, h-1-y) < radius*edge_margin:
         return None
     angles = np.arange(180) * (2*np.pi/180)
     directions = np.column_stack((np.cos(angles), np.sin(angles)))
@@ -106,6 +108,8 @@ def fit_ring_center(edges, ring):
         samples = origin + radii[:, None, None]*directions
         xs, ys = np.rint(samples).astype(np.int32).transpose(2, 0, 1)
         support = edges[np.clip(ys, 0, h-1), np.clip(xs, 0, w-1)] != 0
+        if allow_partial_edge:
+            support &= (0 <= xs) & (xs < w) & (0 <= ys) & (ys < h)
         strength = support.mean(axis=1)
         candidates = np.argsort(-strength)
         fits = []
