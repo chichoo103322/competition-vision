@@ -209,7 +209,8 @@ def at_target(status, point):
 
 def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                     before_start=lambda: None, clock=time.monotonic, sleep=time.sleep,
-                    cancelled=lambda: False, start_request_id=None, qr_work=None, arm_work=None):
+                    cancelled=lambda: False, start_request_id=None, qr_work=None, arm_work=None,
+                    fine_tuner=None):
     """Test dwell gates, optionally replaced by real QR work at work_id 101.
 
     Camera work is polled without blocking controller status checks.
@@ -241,6 +242,7 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
     if qr_search and qr_work is None:
         raise ValueError('QR search requires fresh camera work')
     arm_station_result = None
+    finetune_pending = False
 
     def check_deadline():
         if cancelled():
@@ -354,11 +356,16 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                 sleep(poll_s)
                 continue
             if status['state'] == 3:
-                if segment['segment'] != completed + 1 or status['phase'] != 4:
+                allowed_phases = (4, 7) if fine_tuner is not None else (4,)
+                if segment['segment'] != completed + 1 or status['phase'] not in allowed_phases:
                     raise RuntimeError('unexpected station gate')
-                pose_error = work_pose_error(status, route, status['point_index'])
-                if pose_error:
-                    raise RuntimeError(pose_error)
+                if status['phase'] == 4:
+                    pos_tol = (max(8.0, float(fine_tuner.arrival_tolerance_mm))
+                               if fine_tuner is not None else 8)
+                    pose_error = work_pose_error(status, route, status['point_index'],
+                                                 position_tolerance_mm=pos_tol)
+                    if pose_error:
+                        raise RuntimeError(pose_error)
                 if status['point_index'] in search_gates:
                     if new_tick:
                         if status['point_index'] == qr_search['near_index']:
@@ -371,9 +378,10 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                 current_key = (route['route_id'], status['point_index'])
                 is_qr = qr_work is not None and segment['work_id'] == 101
                 is_arm = arm_work is not None and 102 <= segment['work_id'] <= 107
-                if wait_key != current_key:
+
+                def _start_station_dwell():
+                    nonlocal arm_station_result, wait_since
                     wait_since = clock()
-                    wait_key = current_key
                     if is_qr:
                         if not qr_search:
                             qr_work.start()
@@ -392,6 +400,27 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                                         point_index=status['point_index'], dwell_s=station_dwell_s,
                                         expected_work_yaw_deg=expected_work_yaw(
                                             route, route['points'][status['point_index']])))
+
+                if wait_key != current_key:
+                    wait_since = clock()
+                    wait_key = current_key
+                    if fine_tuner is not None and fine_tuner.handles(segment['work_id']):
+                        fine_tuner.start(status)
+                        finetune_pending = True
+                        log.append(dict(action='chassis_finetune_start', segment=completed + 1,
+                                        work_id=segment['work_id'], point_index=status['point_index']))
+                    else:
+                        finetune_pending = False
+                        _start_station_dwell()
+                if finetune_pending:
+                    ft_result = fine_tuner.poll(status)
+                    check_deadline()
+                    if ft_result is None:
+                        sleep(poll_s)
+                        continue
+                    log.append(dict(action='chassis_finetune_complete', **ft_result))
+                    finetune_pending = False
+                    _start_station_dwell()
                 ready = False
                 if is_qr:
                     if not qr_search and qr_result is None:
@@ -435,6 +464,7 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                     log.append(dict(action='test_station_released', segment=completed,
                                     synthetic_work_done=not is_qr, point_index=status['point_index']))
                     wait_since = wait_key = None
+                    finetune_pending = False
             else:
                 if wait_since is not None:
                     raise RuntimeError('station left before test dwell release')

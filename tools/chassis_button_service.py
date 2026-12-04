@@ -204,6 +204,16 @@ def make_test_station_work(client, config, emit, backend=None):
     return TimedStationWork(client,config['test_station_work'],emit)
 
 
+def make_chassis_finetuner(client, config, start_zone, emit):
+    settings = config.get('chassis_finetune')
+    if not isinstance(settings, dict) or settings.get('enabled') is not True:
+        return None
+    from tools.chassis_finetune import ChassisFineTuner
+    merged = dict(settings)
+    merged.setdefault('lidar_state_url', config.get('state_url', 'http://127.0.0.1:8766/state'))
+    return ChassisFineTuner(client, merged, start_zone=start_zone, emit=emit)
+
+
 def run_attempt(client, config, selected, emit, cancelled, backend=None):
     from tools.qr_station_work import QRStationWork
     qr_settings = dict(config.get('qr_station', {}))
@@ -224,15 +234,18 @@ def run_attempt(client, config, selected, emit, cancelled, backend=None):
 
 def _run_attempt(client, config, selected, emit, cancelled, backend=None, qr_work=None):
     arm_work = make_test_station_work(client,config,emit,backend)
+    fine_tuner = make_chassis_finetuner(client, config, selected['area'], emit) if backend is None else None
+    # 当启用纯底盘微调测试模式（chassis_finetune.enabled=true）时，禁止触发机械臂抓放或对齐作业，确保只跑底盘全程。
+    allow_arm_actions = fine_tuner is None
     arm_config = config.get('arm_alignment') or {}
     if backend is not None and arm_config.get('enabled'):
         raise ValueError('alignment-only test cannot be used as competition grasp feedback')
-    if arm_work is None and arm_config.get('enabled') is True:
+    if allow_arm_actions and arm_work is None and arm_config.get('enabled') is True:
         from tools.arm_alignment_work import ArmAlignmentWork
         arm_work = ArmAlignmentWork(client, arm_config,
             lambda: http_json(arm_config['vision_state_url']))
     turntable = config.get('turntable_work') or {}
-    if getattr(arm_work,'mode',None)!='timed_dwell' and turntable.get('enabled') is True:
+    if allow_arm_actions and getattr(arm_work,'mode',None)!='timed_dwell' and turntable.get('enabled') is True:
         if backend is not None or arm_work is not None:
             raise ValueError('choose one explicitly configured station-work backend')
         from tools.turntable_work import TurntableWork
@@ -307,8 +320,8 @@ def _run_attempt(client, config, selected, emit, cancelled, backend=None, qr_wor
             before_start=before_start, cancelled=cancelled)
         return dict(result='done', status=final_status, mode='competition',
                     simulated_work=False)
-    return run_closed_loop(client, route, qr_work=qr_work, arm_work=arm_work, station_dwell_s=2, poll_s=.2,
-        timeout_s=600, log=RunnerLog(emit), before_start=before_start,
+    return run_closed_loop(client, route, qr_work=qr_work, arm_work=arm_work, fine_tuner=fine_tuner,
+        station_dwell_s=2, poll_s=.2, timeout_s=600, log=RunnerLog(emit), before_start=before_start,
         cancelled=cancelled, start_request_id=selected['request_id'])
 
 
