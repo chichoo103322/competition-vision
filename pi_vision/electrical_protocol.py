@@ -98,8 +98,8 @@ def upload_payload(route):
                 scaled(point['yaw_deg'], 100, 180, 'yaw_deg'))
     payload = struct.pack('<IHHiii', route_id, len(points), 0, *pose(initial))
     for point in points:
-        move = integer(point.get('move_rpm', 40), 1, 120, 'move_rpm')
-        turn = integer(point.get('turn_rpm', 20), 1, 120, 'turn_rpm')
+        move = integer(point.get('move_rpm', 40), 1, 180, 'move_rpm')
+        turn = integer(point.get('turn_rpm', 20), 1, 180, 'turn_rpm')
         work = integer(point.get('work_id', 0), 0, 65535, 'work_id')
         payload += struct.pack('<iiiHHHH', *pose(point), move, turn, work, int(work != 0))
     return payload

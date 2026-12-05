@@ -21,23 +21,119 @@ def _load_model():
     )
 
 
-def test_extract_center_ring_px_prefers_ring2_then_midpoint():
-    state = {'rings': [
-        {'position_id': 1, 'center_x': 300.0, 'center_y': 550.0},
-        {'position_id': 2, 'center_x': 680.0, 'center_y': 562.0},
-        {'position_id': 3, 'center_x': 1060.0, 'center_y': 552.0},
-    ]}
-    px, src = extract_center_ring_px(state)
+def _ring_state(acquired_s, *rings, seq=1):
+    return {
+        'position_identity_enabled': True,
+        'ring_observation': {'valid': True, 'source_sequence': seq,
+                             'acquired_monotonic_s': acquired_s},
+        'rings': [dict(position_id=number, position_status='candidate', center_x=x, center_y=y)
+                  for number, x, y in rings],
+    }
+
+
+def test_extract_center_ring_px_requires_unique_number_2_on_new_frame():
+    state = _ring_state(100.0, (1, 300.0, 550.0), (2, 680.0, 562.0), (3, 1060.0, 552.0))
+    px, src = extract_center_ring_px(state, acquired_not_before_s=100.0)
     assert src == 'position_2'
     assert px == (680.0, 562.0)
 
-    state_no2 = {'rings': [
-        {'position_id': 1, 'center_x': 300.0, 'center_y': 550.0},
-        {'position_id': 3, 'center_x': 1060.0, 'center_y': 554.0},
-    ]}
-    px2, src2 = extract_center_ring_px(state_no2)
-    assert src2 == 'midpoint_1_3'
-    assert px2 == (680.0, 552.0)
+    state_no2 = _ring_state(100.0, (1, 300.0, 550.0), (3, 1060.0, 554.0))
+    assert extract_center_ring_px(state_no2, acquired_not_before_s=100.0) == ((680.0, 552.0), 'midpoint_1_3')
+    duplicate = _ring_state(100.0, (2, 680.0, 562.0), (2, 700.0, 563.0))
+    assert extract_center_ring_px(duplicate, acquired_not_before_s=100.0) == (None, 'position_2_ambiguous')
+    assert extract_center_ring_px(state, acquired_not_before_s=101.0) == (None, 'ring_frame_not_fresh')
+
+    # 模拟暂存区实拍：数字 unreadable 且停偏仅见 2 个相邻圆环 (512, 470) 与 (890, 473)
+    state_two_unreadable = {
+        'position_identity_enabled': True,
+        'ring_observation': {'valid': True, 'source_sequence': 19, 'acquired_monotonic_s': 100.0},
+        'rings': [
+            {'position_id': None, 'position_status': 'unreadable', 'center_x': 512.0, 'center_y': 470.0},
+            {'position_id': None, 'position_status': 'unreadable', 'center_x': 890.0, 'center_y': 473.0},
+        ],
+    }
+    assert extract_center_ring_px(state_two_unreadable, acquired_not_before_s=100.0) == ((512.0, 470.0), 'nearest_center_of_two')
+    assert extract_center_ring_px(state_two_unreadable, acquired_not_before_s=100.0,
+                                  require_position_id=True) == (None, 'position_2_missing')
+    disabled = dict(state, ring_observation={'status': 'disabled', 'valid': False})
+    assert extract_center_ring_px(disabled, acquired_not_before_s=100.0) == (None, 'ring_observation_disabled')
+
+
+def test_camera_center_can_finish_without_reanchoring_odometry():
+    class NoVisionCommand:
+        def vision(self, *args, **kwargs):
+            raise AssertionError('camera-center verification must not reanchor map position')
+
+    tuner = ChassisFineTuner(
+        NoVisionCommand(), {'reference_ring2_px': [640, 360], 'visual_confirm_frames': 1,
+                            'visual_reset_odometry': False}, origin_model=_load_model(),
+        fetch_vision=lambda: _ring_state(100.0, (2, 640, 360)), clock=lambda: 100.0)
+    status = dict(route_id=9, point_index=4, work_id=103, state=3, phase=4)
+    tuner.start(status)
+    result = tuner.poll(status)
+    assert result['status'] == 'aligned'
+    assert result['history'][0]['action'] == 'aligned_without_odom_reset'
+
+
+def test_station_reference_can_use_either_outer_ring_and_prefers_ring_two(tmp_path):
+    model = _load_model()
+    reference = dict(resolution=[1280, 720], camera_source=model.camera_source,
+                     rings_px={'1': [297.74, 516.95], '2': [672.12, 511.39], '3': [1054.10, 504.39]})
+    path = tmp_path / 'reference.json'
+    path.write_text(json.dumps(dict(schema_version=1, stations={'storage': reference})), encoding='utf-8')
+    settings = dict(visual_reference_path=str(path), visual_confirm_frames=1, max_step_mm=1,
+                    visual_reset_odometry=True)
+    sent = []
+
+    class Client:
+        def vision(self, *args, **kwargs):
+            sent.append(kwargs)
+
+    def frame(*rings):
+        return dict(_ring_state(100.0, *rings), camera_source=model.camera_source,
+                    preview=dict(source_width=1280, source_height=720))
+
+    tuner = ChassisFineTuner(Client(), settings, origin_model=model, clock=lambda: 100.0)
+    status = dict(route_id=9, point_index=6, work_id=104, state=3, phase=4)
+    for number in (1, 3):
+        x, y = reference['rings_px'][str(number)]
+        tuner.fetch_vision = lambda: frame((number, x, y))
+        tuner.start(status)
+        result = tuner.poll(status)
+        assert result['status'] == 'aligned'
+        assert result['history'][0]['meta']['ring_source'] == f'position_{number}'
+
+    tuner.fetch_vision = lambda: frame((1, 297.74, 460.0), (2, 672.12, 511.39), (3, 1054.10, 480.0))
+    tuner.start(status)
+    result = tuner.poll(status)
+    assert result['status'] == 'aligned'
+    assert result['history'][0]['meta']['ring_source'] == 'position_2'
+    assert not sent
+
+    tuner.fetch_vision = lambda: frame((1, 297.74, 516.95), (1, 320.0, 516.95))
+    tuner.start(status)
+    assert tuner._compute_visual_delta(dict(tuner._active, observe_since=100.0))[1]['reason'] == 'no_unique_numbered_ring'
+
+    tuner.fetch_vision = lambda: frame((2, 672.12, 511.39))
+    tuner.start(dict(status, work_id=103))
+    assert tuner._compute_visual_delta(dict(tuner._active, observe_since=100.0))[1]['reason'] == 'visual_reference_missing'
+    assert not tuner.handles(107)
+
+    route_tuner = ChassisFineTuner(Client(), dict(settings, legacy_visual_works=[103, 106],
+                                                 reference_ring2_px=[640, 360]),
+                                  origin_model=model, clock=lambda: 100.0)
+    route_tuner.fetch_vision = lambda: frame((2, 640, 360))
+    for work_id in (103, 106):
+        station = dict(status, work_id=work_id)
+        route_tuner.start(station)
+        assert route_tuner.poll(station)['status'] == 'aligned'
+    assert not sent
+
+    tuner.fetch_vision = lambda: frame((3, 1054.10, 660.0))
+    tuner.start(status)
+    assert tuner.poll(status) is None
+    assert len(sent) == 1 and abs(sent[0]['dy_mm']) > settings['max_step_mm']
+    assert sent[0]['dyaw_deg'] == 0.0
 
 
 def test_align_lidar_2d_icp_recovers_translation_and_yaw_with_outliers():
@@ -70,7 +166,7 @@ def test_align_lidar_2d_icp_recovers_translation_and_yaw_with_outliers():
     assert stats['inliers'] >= 150
 
 
-def test_chassis_finetuner_visual_phase7_and_legacy_passthrough():
+def test_chassis_finetuner_visual_phase7_multiframe_median_and_right_arm_mapping():
     model = _load_model()
     sent = []
 
@@ -79,7 +175,8 @@ def test_chassis_finetuner_visual_phase7_and_legacy_passthrough():
             sent.append((route_id, point_index, work_id, dx_mm, dy_mm, dyaw_deg, confidence))
             return {'code': 0}
 
-    # 1. 新电控固件：先等云台 PREPARING -> WAIT_VISION，前 1 帧 no_rings 不秒跳，再 phase 4 -> 7 -> 4 复检到位
+    # 1. 新电控固件：先等云台 PREPARING -> WAIT_VISION，连续 3 帧中值确认后再发微调，
+    # 且默认右侧云台映射下 [511, 470] 相对 [685, 560] 应解出 dx≈+72mm(前进), dy≈-36mm(右移)
     ring_calls = [0]
     arm_state = ['PREPARING']
 
@@ -89,17 +186,20 @@ def test_chassis_finetuner_visual_phase7_and_legacy_passthrough():
 
     def fetch_vision():
         ring_calls[0] += 1
-        if ring_calls[0] == 1:
-            return {'rings': []}
-        if ring_calls[0] == 2:
-            return {'rings': [{'position_id': 2, 'center_x': 740.0, 'center_y': 500.0}]}
-        return {'rings': [{'position_id': 2, 'center_x': 685.0, 'center_y': 560.0}]}
+        c = ring_calls[0]
+        if c == 1:
+            return _ring_state(now[0], seq=c)
+        if c in (2, 3, 4):
+            pts = {2: (510.0, 471.0), 3: (511.0, 470.0), 4: (512.0, 469.0)}[c]
+            return _ring_state(now[0], (2, pts[0], pts[1]), seq=c)
+        return _ring_state(now[0], (2, 685.0, 560.0), seq=c)
 
     now = [100.0]
     tuner = ChassisFineTuner(
         FakeArmClient(),
         {'reference_ring2_px': [685.0, 560.0], 'visual_tolerance_mm': 6.0,
-         'observe_timeout_s': 3.0, 'settle_after_move_s': 0.5},
+         'observe_timeout_s': 3.0, 'settle_after_move_s': 0.5,
+         'visual_confirm_frames': 3, 'visual_confirm_span_s': 0.1},
         fetch_vision=fetch_vision, origin_model=model, clock=lambda: now[0],
     )
     status = {'route_id': 9, 'point_index': 4, 'work_id': 103, 'state': 3, 'phase': 4}
@@ -111,14 +211,18 @@ def test_chassis_finetuner_visual_phase7_and_legacy_passthrough():
     assert ring_calls[0] == 0 and len(sent) == 0
     # 云台回到 WAIT_VISION，第 1 帧空图不秒跳
     arm_state[0] = 'WAIT_VISION'
-    now[0] += 0.3
+    now[0] += 0.1
     assert tuner.poll(status) is None
     assert ring_calls[0] == 1 and len(sent) == 0
-    # 第 2 帧识别到 2 号环，发出微调 (confidence=800)
-    now[0] += 0.3
+    # 连续 3 帧不同 seq 才确认中值 (511, 470) 并发送微调
+    now[0] += 0.1
+    assert tuner.poll(status) is None and len(sent) == 0
+    now[0] += 0.1
+    assert tuner.poll(status) is None and len(sent) == 0
+    now[0] += 0.1
     assert tuner.poll(status) is None
     assert len(sent) == 1 and sent[0][2] == 103 and sent[0][6] == 800
-    assert abs(sent[0][3]) > 5 or abs(sent[0][4]) > 5
+    assert 65 <= sent[0][3] <= 78 and -42 <= sent[0][4] <= -30
 
     # 电控进入 phase=7 执行微调
     now[0] += 0.2
@@ -126,19 +230,28 @@ def test_chassis_finetuner_visual_phase7_and_legacy_passthrough():
     # 电控回到 phase=4，先等待 settle_after_move_s=0.5s
     now[0] += 0.5
     assert tuner.poll(dict(status, phase=4)) is None
-    # 稳定后二次复检已在容差内 -> 发 (0,0,0,1000) 并返回 aligned
+    # 稳定后连续 3 帧复检已在容差内 -> 发 (0,0,0,1000) 并返回 aligned
     now[0] += 0.6
+    assert tuner.poll(dict(status, phase=4)) is None
+    now[0] += 0.1
+    assert tuner.poll(dict(status, phase=4)) is None
+    now[0] += 0.1
     done = tuner.poll(dict(status, phase=4))
     assert done is not None and done['status'] == 'aligned'
     assert sent[-1][3:7] == (0.0, 0.0, 0.0, 1000)
 
     # 2. 旧电控固件：发 TYPE_VISION 后一直保持 phase=4 -> 超 legacy_grace_s 平滑放行
     sent.clear()
-    ring_calls[0] = 0
+    seq2 = [0]
+
+    def fetch_legacy():
+        seq2[0] += 1
+        return _ring_state(now[0], (2, 740.0, 500.0), seq=seq2[0])
+
     tuner2 = ChassisFineTuner(
         FakeClient(),
-        {'reference_ring2_px': [685.0, 560.0], 'legacy_grace_s': 0.4},
-        fetch_vision=lambda: {'rings': [{'position_id': 2, 'center_x': 740.0, 'center_y': 500.0}]},
+        {'reference_ring2_px': [685.0, 560.0], 'legacy_grace_s': 0.4, 'visual_confirm_frames': 1},
+        fetch_vision=fetch_legacy,
         origin_model=model, clock=lambda: now[0],
     )
     tuner2.start(status)
@@ -229,9 +342,9 @@ def test_run_closed_loop_with_finetuner_never_triggers_arm_grasp_or_place():
 
     def fetch_vision():
         vision_step[0] += 1
-        if vision_step[0] == 1:
-            return {'rings': [{'position_id': 2, 'center_x': 735.0, 'center_y': 510.0}]}
-        return {'rings': [{'position_id': 2, 'center_x': 685.0, 'center_y': 560.0}]}
+        if vision_step[0] <= 3:
+            return _ring_state(now[0], (2, 735.0, 510.0), seq=vision_step[0])
+        return _ring_state(now[0], (2, 685.0, 560.0), seq=vision_step[0])
 
     now = [100.0]
 
@@ -240,7 +353,7 @@ def test_run_closed_loop_with_finetuner_never_triggers_arm_grasp_or_place():
         return now[0]
 
     tuner = ChassisFineTuner(
-        client, {'reference_ring2_px': [685.0, 560.0]},
+        client, {'reference_ring2_px': [685.0, 560.0], 'visual_confirm_frames': 3},
         start_zone=1, fetch_vision=fetch_vision, origin_model=model,
         home_templates={1: home_tpl}, clock=fake_clock,
     )
@@ -255,3 +368,131 @@ def test_run_closed_loop_with_finetuner_never_triggers_arm_grasp_or_place():
     assert len(client.vision_calls) == 2
     assert len(client.arm_calls) == 0
     assert any(item.get('action') == 'chassis_finetune_complete' for item in log)
+
+
+def test_placement_rings_partial_arcs_fit_on_all_four_borders_only_when_enabled():
+    import cv2
+    from pi_vision.placement_rings import PlacementRings
+
+    w, h = 1280, 720
+    radii = (55, 75, 95, 118, 140)
+    strict = PlacementRings((w, h), allow_clipped_arcs=False)
+    partial = PlacementRings((w, h), allow_clipped_arcs=True)
+
+    # 覆盖上、下、左、右四条边缘截断（甚至圆心略在画面外）
+    border_cases = [
+        ('top', 640, -10),
+        ('bottom', 640, h + 10),
+        ('left', -10, 360),
+        ('right', w + 10, 360),
+    ]
+    for side, cx, cy in border_cases:
+        img = np.full((h, w, 3), 235, dtype=np.uint8)
+        for r in radii:
+            cv2.circle(img, (cx, cy), r, (25, 25, 25), 3, lineType=cv2.LINE_AA)
+        # 严格模式（云台抓放默认）保持拒绝残缺环
+        assert strict.detect(img) == [], f'strict mode should reject {side}-clipped ring'
+        # 底盘微调放宽模式应恢复真实圆心
+        detected = partial.detect(img)
+        assert len(detected) == 1, f'partial mode missed {side}-clipped ring'
+        ring = detected[0]
+        assert ring.center_method == 'partial_concentric_arc_fit'
+        assert math.hypot(ring.center_x - cx, ring.center_y - cy) < 5.0, (side, ring)
+
+    # 干扰校验：边缘直线/矩形不应被误检为残缺圆环
+    clutter = np.full((h, w, 3), 235, dtype=np.uint8)
+    cv2.rectangle(clutter, (100, 0), (500, 120), (20, 20, 20), 3)
+    cv2.line(clutter, (0, 80), (w - 1, 80), (20, 20, 20), 3)
+    assert partial.detect(clutter) == []
+
+
+def test_chassis_finetuner_adjusts_from_numbered_partial_ring():
+    model = _load_model()
+    sent = []
+
+    class FakeClient:
+        def vision(self, route_id, point_index, work_id, *, dx_mm, dy_mm, dyaw_deg, confidence):
+            sent.append((dx_mm, dy_mm, dyaw_deg, confidence))
+            return {'code': 0}
+
+    # 第 1 次读到上边缘的残缺 2 号环 -> 以同编号环的目标计算修正；
+    # 第 2 次拉进画面但仍偏 -> 继续微调；
+    # 第 3 次完整读出 2 号环且在容差内 -> 成功对齐并清零里程计。
+    frames = [
+        {
+            'position_identity_enabled': True,
+            'ring_observation': {'valid': True, 'source_sequence': 1, 'acquired_monotonic_s': 100.0},
+            'rings': [{
+                'position_id': 2, 'position_status': 'candidate',
+                'center_x': 685.0, 'center_y': 15.0, 'center_method': 'partial_concentric_arc_fit',
+            }],
+        },
+        _ring_state(102.0, (2, 685.0, 420.0), seq=2),
+        _ring_state(104.0, (2, 685.0, 560.0), seq=3),
+    ]
+    idx = [0]
+    now = [100.0]
+
+    def fetch():
+        item = frames[min(idx[0], len(frames) - 1)]
+        return item
+
+    tuner = ChassisFineTuner(
+        FakeClient(),
+        {'reference_ring2_px': [685.0, 560.0], 'visual_confirm_frames': 1, 'settle_after_move_s': 0.1},
+        fetch_vision=fetch, origin_model=model, clock=lambda: now[0],
+    )
+    assert tuner.max_attempts == 3
+    status = {'route_id': 9, 'point_index': 4, 'work_id': 103, 'state': 3, 'phase': 4}
+    tuner.start(status)
+
+    # Attempt 1: 已确认编号的残缺圆环触发第一次微调
+    assert tuner.poll(status) is None
+    assert len(sent) == 1 and sent[0][3] == 800
+    assert tuner._active['history'][-1]['meta']['ring_source'] == 'position_2'
+
+    # 模拟电控走完 phase=7 -> phase=4
+    now[0] = 101.0
+    assert tuner.poll(dict(status, phase=7)) is None
+    now[0] = 101.5
+    assert tuner.poll(dict(status, phase=4)) is None
+    now[0] = 102.0
+    idx[0] = 1
+
+    # Attempt 2: 拉回画面后继续微调
+    assert tuner.poll(status) is None
+    assert len(sent) == 2 and sent[1][3] == 800
+
+    now[0] = 103.0
+    assert tuner.poll(dict(status, phase=7)) is None
+    now[0] = 103.5
+    assert tuner.poll(dict(status, phase=4)) is None
+    now[0] = 104.0
+    idx[0] = 2
+
+    # Attempt 3: 读到完整 2 号环并在容差内 -> 对齐完成
+    result = tuner.poll(status)
+    assert result is not None and result['status'] == 'aligned'
+    assert result['attempts'] == 2
+    assert sent[-1] == (0.0, 0.0, 0.0, 1000)
+
+    # 无编号残弧即使落在 2 号环的基准处，也不能判定对齐或触发运动。
+    sent.clear()
+    tuner2 = ChassisFineTuner(
+        FakeClient(),
+        {'reference_ring2_px': [685.0, 560.0], 'visual_confirm_frames': 1, 'observe_timeout_s': 0},
+        fetch_vision=lambda: {
+            'position_identity_enabled': True,
+            'ring_observation': {'valid': True, 'source_sequence': 9, 'acquired_monotonic_s': 100.0},
+            'rings': [{
+                'position_id': None, 'position_status': 'unreadable',
+                'center_x': 685.0, 'center_y': 560.0, 'center_method': 'partial_concentric_arc_fit',
+            }],
+        },
+        origin_model=model, clock=lambda: 100.0,
+    )
+    tuner2.start(status)
+    res2 = tuner2.poll(status)
+    assert res2 is not None and res2['status'] == 'skipped_no_observation'
+    assert res2['meta']['reason'] == 'position_2_missing'
+    assert sent == []

@@ -9,6 +9,7 @@ import json
 import importlib
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import signal
@@ -214,6 +215,13 @@ def make_chassis_finetuner(client, config, start_zone, emit):
     return ChassisFineTuner(client, merged, start_zone=start_zone, emit=emit)
 
 
+def _test_route_poll_s(config):
+    poll_s = config.get('test_route_poll_s', .2)
+    if type(poll_s) not in (int, float) or not math.isfinite(poll_s) or poll_s <= 0:
+        raise ValueError('test_route_poll_s must be positive and finite')
+    return poll_s
+
+
 def run_attempt(client, config, selected, emit, cancelled, backend=None):
     from tools.qr_station_work import QRStationWork
     qr_settings = dict(config.get('qr_station', {}))
@@ -321,7 +329,7 @@ def _run_attempt(client, config, selected, emit, cancelled, backend=None, qr_wor
         return dict(result='done', status=final_status, mode='competition',
                     simulated_work=False)
     return run_closed_loop(client, route, qr_work=qr_work, arm_work=arm_work, fine_tuner=fine_tuner,
-        station_dwell_s=2, poll_s=.2, timeout_s=600, log=RunnerLog(emit), before_start=before_start,
+        station_dwell_s=2, poll_s=_test_route_poll_s(config), timeout_s=600, log=RunnerLog(emit), before_start=before_start,
         cancelled=cancelled, start_request_id=selected['request_id'])
 
 
@@ -333,6 +341,8 @@ def main(argv=None):
     modes.add_argument('--competition-backend', help='explicit real module:factory; no timed work')
     args = parser.parse_args(argv)
     config = json.loads(args.config.read_text())
+    if args.test_only_route:
+        _test_route_poll_s(config)
     root = Path(config['output_root'])
     root.mkdir(parents=True, exist_ok=True)
     cancel = [False]

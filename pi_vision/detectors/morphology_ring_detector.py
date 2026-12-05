@@ -96,6 +96,7 @@ class RingRegionDetector:
         if min(x, y) < 0 or min(w, h) <= 0:
             raise ValueError('invalid ring ROI')
         self.detector, self.roi = detector, tuple(roi)
+        self.position_identity_enabled = getattr(detector, 'position_identity_enabled', False)
 
     def detect(self, frame):
         from dataclasses import replace

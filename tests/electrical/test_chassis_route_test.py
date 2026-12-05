@@ -3,6 +3,7 @@ import math
 
 import pytest
 
+from pi_vision.electrical_protocol import upload_payload
 from pi_vision.electrical_routes import (compile_chassis_test, configure_work_heading_mode,
                                          first_segment_only, work_pose_error)
 from tools.chassis_route_sim import synthetic_plan
@@ -415,6 +416,29 @@ def test_work_heading_wrap_and_absolute_station_offsets_do_not_accumulate():
     assert points[4]['expected_work_yaw_deg'] == -100
     assert work_pose_error(dict(point_index=0, work_id=101, x_mm=1, y_mm=1,
                                 yaw_deg=-100), route, 0) is None
+
+
+@pytest.mark.parametrize('zone', [1, 2])
+def test_material_firmware_advance_uses_local_arrival_target_only(zone):
+    state, legacy, profile, _ = prepared(zone)
+    route = compile_chassis_test(state['mission_plan'], state['navigation']['nodes'],
+                                 route_id=legacy['route_id'], material_station_advance_mm=100, **profile)
+    assert upload_payload(legacy) == upload_payload(route)
+    for index, p in enumerate(route['points']):
+        if not p['work_id']:
+            continue
+        yaw = p['expected_work_yaw_deg']
+        at_waypoint = dict(work_id=p['work_id'], x_mm=p['x_mm'], y_mm=p['y_mm'], yaw_deg=yaw)
+        if p['work_id'] not in (102, 105):
+            assert work_pose_error(at_waypoint, route, index) is None
+            continue
+        angle = math.radians(yaw)
+        advanced = dict(at_waypoint, x_mm=p['x_mm'] + round(100*math.cos(angle)),
+                        y_mm=p['y_mm'] + round(100*math.sin(angle)))
+        assert work_pose_error(advanced, route, index) is None
+        assert work_pose_error(at_waypoint, route, index, position_tolerance_mm=150) == (
+            'WAIT_WORK position outside arrival tolerance')
+        assert work_pose_error(at_waypoint, legacy, index) is None
 
 
 def test_phase6_waits_through_turn_and_only_then_releases_test_work():

@@ -521,8 +521,10 @@ def validate_profile(profile):
     if type(profile['heading_deg']) not in (int, float) or profile['heading_deg'] not in (-180, -90, 0, 90, 180):
         raise ValueError('fixed heading must be a cardinal map direction')
     for key in ('move_rpm', 'turn_rpm', 'approach_rpm'):
-        integer(profile[key], 1, 120, key)
+        integer(profile[key], 1, 180, key)
     integer(profile['approach_distance_mm'], 1, 300, 'approach_distance_mm')
+    integer(profile.get('material_station_advance_mm', 0), 0, 100,
+            'material_station_advance_mm')
     if profile['approach_rpm'] >= profile['move_rpm']:
         raise ValueError('approach RPM must be below cruise RPM')
     if profile['initial_pose']['yaw_deg'] != profile['heading_deg']:

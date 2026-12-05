@@ -66,12 +66,68 @@ def work_pose_error(status, route, point_index, *, position_tolerance_mm=8,
         return 'invalid reported work pose'
     if not point.get('work_id') or status.get('work_id') != point['work_id']:
         return 'work point identity mismatch'
-    if math.hypot(status['x_mm'] - point['x_mm'], status['y_mm'] - point['y_mm']) > position_tolerance_mm:
+    target_x, target_y = point['x_mm'], point['y_mm']
+    work_yaw = expected_work_yaw(route, point)
+    advance_mm = route.get('material_station_advance_mm', 0)
+    if advance_mm and point['work_id'] in (102, 105):
+        # The firmware moves this last distance itself. Apply it only to
+        # arrival validation, never to the waypoint sent over UART.
+        heading = math.radians(work_yaw)
+        target_x += advance_mm * math.cos(heading)
+        target_y += advance_mm * math.sin(heading)
+        position_tolerance_mm = min(position_tolerance_mm, 8.0)
+    if math.hypot(status['x_mm'] - target_x, status['y_mm'] - target_y) > position_tolerance_mm:
         return 'WAIT_WORK position outside arrival tolerance'
-    yaw_error = wrap_deg(status['yaw_deg'] - expected_work_yaw(route, point))
+    yaw_error = wrap_deg(status['yaw_deg'] - work_yaw)
     if abs(yaw_error) > yaw_tolerance_deg:
         return 'WAIT_WORK work-heading outside arrival tolerance'
     return None
+
+
+def prepare_chassis_visual_trim(route, status, observation, *, now_s,
+                               wait_work_since_s, max_age_s, max_step_mm):
+    """Prepare a translation-only station correction; never send or move.
+
+    The observation is a confirmed, metric measurement of the chassis center,
+    acquired in the same monotonic clock domain after this WAIT_WORK began.
+    The caller must supply a fresh controller status and commissioned limits.
+    """
+    require_electrical_frame(route.get('coordinate_frame'))
+    require_electrical_frame(observation.get('coordinate_frame'))
+    if status.get('state') != 3 or status.get('phase') != 4:
+        raise ValueError('visual trim requires a stationary WAIT_WORK gate')
+    if status.get('fault') != 0 or status.get('chassis_fault') != 0:
+        raise ValueError('visual trim requires fault-free chassis feedback')
+    route_id = integer(route.get('route_id'), 1, 0xffffffff, 'route_id')
+    point_index = integer(status.get('point_index'), 0, len(route['points']) - 1, 'point_index')
+    point = route['points'][point_index]
+    work_id = point.get('work_id')
+    if work_id not in (103, 104, 106, 107):
+        raise ValueError('visual trim is available for processing and storage stops')
+    identity = dict(route_id=route_id, point_index=point_index, work_id=work_id)
+    if any(status.get(k) != v or observation.get(k) != v for k, v in identity.items()):
+        raise ValueError('visual trim must match this route and station')
+    if observation.get('confirmed') is not True:
+        raise ValueError('visual trim requires a confirmed calibrated observation')
+
+    captured_s = observation.get('captured_monotonic_s')
+    measured_x, measured_y = observation.get('x_mm'), observation.get('y_mm')
+    yaw_deg = status.get('yaw_deg')
+    values = (captured_s, measured_x, measured_y, yaw_deg, now_s, wait_work_since_s,
+              max_age_s, max_step_mm)
+    if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+        raise ValueError('visual trim requires finite metric pose, times, and limits')
+    if (max_age_s <= 0 or max_step_mm <= 0 or not 0 <= wait_work_since_s <= captured_s <= now_s
+            or now_s - captured_s >= max_age_s):
+        raise ValueError('visual trim observation is stale or outside the station time window')
+    confidence = integer(observation.get('confidence'), 1, 1000, 'confidence')
+    dx, dy = point['x_mm'] - measured_x, point['y_mm'] - measured_y
+    if math.hypot(dx, dy) > max_step_mm:
+        raise ValueError('visual offset exceeds the commissioned correction limit')
+    heading = math.radians(yaw_deg)
+    c, s = math.cos(heading), math.sin(heading)
+    return dict(identity, dx_mm=c * dx + s * dy, dy_mm=-s * dx + c * dy,
+                dyaw_deg=0.0, confidence=confidence)
 
 
 def compile_preview(plan, nodes, *, route_id, initial_pose, segment_yaws_deg,
@@ -92,8 +148,8 @@ def compile_preview(plan, nodes, *, route_id, initial_pose, segment_yaws_deg,
         raise ValueError('plan evidence is invalid')
     integer(plan['settings']['start_zone'], 1, 2, 'start_zone')
     integer(route_id, 1, 0xffffffff, 'route_id')
-    integer(move_rpm, 1, 120, 'move_rpm')
-    integer(turn_rpm, 1, 120, 'turn_rpm')
+    integer(move_rpm, 1, 180, 'move_rpm')
+    integer(turn_rpm, 1, 180, 'turn_rpm')
     if len(segment_yaws_deg) != 8:
         raise ValueError('provide all eight headings explicitly')
     for yaw in segment_yaws_deg:
@@ -224,7 +280,7 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
                          move_rpm, turn_rpm, approach_rpm, approach_distance_mm, coordinate_frame,
                          footprint=None, stage_limit=8, stop_strategy='controller_deceleration',
                          work_heading_mode_enabled=True, test_turn_sweep_ignored_cells=(),
-                         test_ignore_turn_obstacles=False):
+                         test_ignore_turn_obstacles=False, material_station_advance_mm=0):
     """Axis-path test; firmware decelerates and turns into each work stop.
 
     Grid edges must be axis-aligned. With work-heading mode the STM32 holds
@@ -235,8 +291,9 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
     """
     if stop_strategy not in ('controller_deceleration', 'split_approach'):
         raise ValueError('unknown stop strategy')
-    integer(approach_rpm, 1, 120, 'approach_rpm')
+    integer(approach_rpm, 1, 180, 'approach_rpm')
     integer(approach_distance_mm, 1, 300, 'approach_distance_mm')
+    integer(material_station_advance_mm, 0, 100, 'material_station_advance_mm')
     if heading_deg not in (-180, -90, 0, 90, 180) or type(heading_deg) not in (int, float):
         raise ValueError('chassis test heading must be a map cardinal direction')
     if initial_pose['yaw_deg'] != heading_deg:
@@ -247,6 +304,8 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
                             segment_yaws_deg=[heading_deg] * 8,
                             move_rpm=move_rpm, turn_rpm=turn_rpm, coordinate_frame=coordinate_frame,
                             stage_limit=stage_limit, work_heading_mode_enabled=work_heading_mode_enabled)
+    if material_station_advance_mm:
+        route['material_station_advance_mm'] = material_station_advance_mm
     coordinates = {node['id']: tuple(round(v * 1000) for v in node['xy']) for node in nodes}
     previous = None
     for segment in plan['segments'][:stage_limit]:

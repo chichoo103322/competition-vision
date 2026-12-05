@@ -1,8 +1,8 @@
 """底盘到站微调模块（纯底盘微调，绝不触发任何云台抓取/放置动作）。
 
 支持两类工位微调，统一通过电控 TYPE_VISION (0x30) 接口下发车体坐标系微调量：
-1. 粗加工区 (103/106) 与暂存区 (104/107)：读取下视物料相机 /state 的 2 号环（或 1/3 号环中点），
-   利用已标定的 OriginPlacementModel 计算与理想停靠像素的地面毫米偏差，让底盘微调对准。
+1. 粗加工区 (103/106) 与首轮暂存区 (104)：利用既有 OriginPlacementModel 计算相对停车基准的地面位移。
+   优先读 2 号环；启用工位基准后，2 号缺失时可用唯一识别的 1 号或 3 号估计位移。
 2. 启停区 (108)：读取激光雷达 /state 的近场点云，与预先录制的理想启停区点云模板做 2D 截断 ICP 匹配，
    计算回库偏差并微调底盘入框。
 
@@ -18,9 +18,14 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from tools.arm_ring_predict import load_origin_model
+from tools.arm_ring_predict import (
+    ORIGIN_HORIZONTAL_TOLERANCE_CDEG,
+    ORIGIN_Z_TOLERANCE_CDEG,
+    load_origin_model,
+)
 
-VISUAL_FINE_TUNE_WORKS = frozenset({103, 104, 106, 107})
+VISUAL_STATIONS = {103: 'rough', 104: 'storage', 106: 'rough'}
+VISUAL_FINE_TUNE_WORKS = frozenset(VISUAL_STATIONS)
 HOME_FINE_TUNE_WORKS = frozenset({108})
 FINE_TUNE_PHASE = 7
 
@@ -38,30 +43,100 @@ def _wrap_deg(angle_deg):
     return angle_deg
 
 
-def extract_center_ring_px(vision_state):
-    """从 material-vision /state 提取 2 号环中心像素（若缺 2 号环则用 1/3 号环中点或 3 环中间值兜底）。"""
-    rings = (vision_state or {}).get('rings') or []
+def _ring_points(vision_state, acquired_not_before_s):
+    state = vision_state or {}
+    observation = state.get('ring_observation') or {}
+    if observation.get('valid') is not True:
+        return None, None, 'ring_observation_' + str(observation.get('status', 'missing'))
+    captured_s = observation.get('acquired_monotonic_s')
+    if (type(captured_s) not in (int, float) or not math.isfinite(captured_s)
+            or captured_s < acquired_not_before_s or not observation.get('source_sequence')):
+        return None, None, 'ring_frame_not_fresh'
+    rings = state.get('rings') or []
     if not rings:
-        return None, 'no_rings'
-    by_id = {}
-    for item in rings:
-        pid = item.get('position_id')
-        cx, cy = item.get('center_x'), item.get('center_y')
-        if cx is None or cy is None:
+        return None, None, 'no_rings'
+
+    valid_pts = []
+    numbered = {1: [], 2: [], 3: []}
+    for ring in rings:
+        cx, cy = ring.get('center_x'), ring.get('center_y')
+        if type(cx) not in (int, float) or type(cy) not in (int, float) or not (math.isfinite(cx) and math.isfinite(cy)):
             continue
-        if pid in (1, 2, 3):
-            by_id.setdefault(int(pid), []).append((float(cx), float(cy)))
-    if len(by_id.get(2, ())) == 1:
-        return by_id[2][0], 'position_2'
-    if len(by_id.get(1, ())) == 1 and len(by_id.get(3, ())) == 1:
-        p1, p3 = by_id[1][0], by_id[3][0]
-        return (0.5 * (p1[0] + p3[0]), 0.5 * (p1[1] + p3[1])), 'midpoint_1_3'
-    valid = [(float(r['center_x']), float(r['center_y']))
-             for r in rings if r.get('center_x') is not None and r.get('center_y') is not None]
-    if len(valid) == 3:
-        valid.sort(key=lambda pt: pt[0])
-        return valid[1], 'middle_of_three'
-    return None, f'ambiguous_rings({len(valid)})'
+        pt = (float(cx), float(cy))
+        valid_pts.append(pt)
+        pid = ring.get('position_id')
+        if ring.get('position_status') == 'candidate' and type(pid) is int and pid in numbered:
+            numbered[pid].append(pt)
+    return valid_pts, numbered, None
+
+
+def extract_center_ring_px(vision_state, *, acquired_not_before_s, frame_center_x=640.0,
+                           require_position_id=False):
+    """提取新帧中的 2 号环。几何推断只供非控制诊断使用。"""
+    valid_pts, numbered, reason = _ring_points(vision_state, acquired_not_before_s)
+    if reason:
+        return None, reason
+    pos1_pts, pos2_candidates, pos3_pts = (numbered[i] for i in (1, 2, 3))
+
+    if len(pos2_candidates) == 1:
+        return pos2_candidates[0], 'position_2'
+    if len(pos2_candidates) > 1:
+        return None, 'position_2_ambiguous'
+    if require_position_id:
+        return None, 'position_2_missing'
+    if len(pos1_pts) == 1 and len(pos3_pts) == 1:
+        return (0.5 * (pos1_pts[0][0] + pos3_pts[0][0]), 0.5 * (pos1_pts[0][1] + pos3_pts[0][1])), 'midpoint_1_3'
+
+    # 几何兜底：全画幅 1280x720 大框视野下，不依赖高处易受反光影响的数字识别，按 1-2-3 共线间距锁定 2 号环
+    valid_pts.sort(key=lambda p: p[0])
+    if len(valid_pts) == 3:
+        d1 = math.hypot(valid_pts[1][0] - valid_pts[0][0], valid_pts[1][1] - valid_pts[0][1])
+        d2 = math.hypot(valid_pts[2][0] - valid_pts[1][0], valid_pts[2][1] - valid_pts[1][1])
+        dy_span = max(p[1] for p in valid_pts) - min(p[1] for p in valid_pts)
+        if 240.0 <= d1 <= 520.0 and 240.0 <= d2 <= 520.0 and dy_span <= 140.0:
+            return valid_pts[1], 'middle_of_three'
+    if len(valid_pts) == 2:
+        sep = math.hypot(valid_pts[1][0] - valid_pts[0][0], valid_pts[1][1] - valid_pts[0][1])
+        dy = abs(valid_pts[1][1] - valid_pts[0][1])
+        if 240.0 <= sep <= 520.0 and dy <= 120.0:
+            nearest = min(valid_pts, key=lambda p: abs(p[0] - frame_center_x))
+            if abs(nearest[0] - frame_center_x) <= 360.0:
+                return nearest, 'nearest_center_of_two'
+
+    return None, 'position_2_missing'
+
+
+def _reference_sample(state, reference, acquired_not_before_s):
+    """返回同编号环的原图观测及停车基准，完整环和残弧均可使用。"""
+    _, numbered, reason = _ring_points(state, acquired_not_before_s)
+    if reason:
+        return None, reason
+    preview = state.get('preview') or {}
+    size = [preview.get('source_width'), preview.get('source_height')]
+    if size != reference['resolution'] or state.get('camera_source') != reference['camera_source']:
+        return None, 'visual_reference_camera_mismatch'
+    if len(numbered[2]) > 1:
+        return None, 'position_2_ambiguous'
+    for number in (2, 1, 3):
+        if len(numbered[number]) == 1:
+            return (numbered[number][0], reference['rings_px'][str(number)]), f'position_{number}'
+    return None, 'no_unique_numbered_ring'
+
+
+def _load_visual_references(path):
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    if data.get('schema_version') != 1:
+        raise ValueError('unsupported chassis visual reference schema')
+    references = data['stations']
+    for station, entry in references.items():
+        width, height = entry['resolution']
+        if min(width, height) <= 0 or not entry['camera_source']:
+            raise ValueError(f'invalid camera for chassis visual reference {station}')
+        for number in ('1', '2', '3'):
+            x, y = entry['rings_px'][number]
+            if not (0 <= x < width and 0 <= y < height):
+                raise ValueError(f'invalid ring {number} for chassis visual reference {station}')
+    return references
 
 
 def extract_lidar_xy_m(lidar_state, *, min_range_m=0.22, max_range_m=2.2, angle_sign=None):
@@ -181,23 +256,35 @@ class ChassisFineTuner:
         self.visual_works = set(self.settings.get('visual_works', sorted(VISUAL_FINE_TUNE_WORKS)))
         self.home_works = set(self.settings.get('home_works', sorted(HOME_FINE_TUNE_WORKS)))
         self.reference_ring2_px = tuple(float(v) for v in self.settings.get('reference_ring2_px', (685.0, 560.0)))
+        reference_path = self.settings.get('visual_reference_path')
+        self.visual_references = _load_visual_references(reference_path) if reference_path else None
+        # Older commissioned station targets can coexist with a new per-station reference.
+        self.legacy_visual_works = set(self.settings.get('legacy_visual_works', ()))
         self.visual_tolerance_mm = float(self.settings.get('visual_tolerance_mm', 6.0))
+        self.visual_reset_odometry = self.settings.get('visual_reset_odometry', True)
+        if type(self.visual_reset_odometry) is not bool:
+            raise ValueError('visual_reset_odometry must be boolean')
         self.home_tolerance_mm = float(self.settings.get('home_tolerance_mm', 15.0))
         self.home_yaw_tolerance_deg = float(self.settings.get('home_yaw_tolerance_deg', 1.5))
-        self.max_step_mm = float(self.settings.get('max_step_mm', 140.0))
+        self.max_step_mm = float(self.settings.get('max_step_mm', 145.0))
         self.max_yaw_deg = float(self.settings.get('max_yaw_deg', 12.0))
-        self.max_attempts = int(self.settings.get('max_attempts', 2))
+        self.max_attempts = int(self.settings.get('max_attempts', 3))
         self.move_timeout_s = float(self.settings.get('move_timeout_s', 12.0))
         self.legacy_grace_s = float(self.settings.get('legacy_grace_s', 0.45))
         self.observe_timeout_s = float(self.settings.get('observe_timeout_s', 4.0))
         self.arm_prepare_timeout_s = float(self.settings.get('arm_prepare_timeout_s', 12.0))
         self.settle_after_move_s = float(self.settings.get('settle_after_move_s', 0.5))
         self.arrival_tolerance_mm = float(self.settings.get('arrival_tolerance_mm', 150.0))
+        # 多帧中值确认参数（与云台 RingObserver 一致，抑制单帧抖动）
+        self.visual_confirm_frames = max(1, int(self.settings.get('visual_confirm_frames', 3)))
+        self.visual_confirm_span_s = float(self.settings.get('visual_confirm_span_s', 0.12))
+        self.visual_max_jitter_px = float(self.settings.get('visual_max_jitter_px', 4.0))
 
-        # 相机世界坐标系到车体 (dx_forward, dy_left) 的方向符号配置，方便实车按需翻转/互换
-        self.vision_swap_xy = bool(self.settings.get('vision_swap_xy', False))
-        self.vision_sign_x = float(self.settings.get('vision_sign_x', 1.0))
-        self.vision_sign_y = float(self.settings.get('vision_sign_y', 1.0))
+        # 相机世界坐标系(云台原点伸出+wx朝车体正右侧-Y、+wy朝车尾-X)到车体(dx_forward, dy_left)的默认映射：
+        # dx_body = -dw_y, dy_body = -dw_x，即 swap_xy=True, sign_x=-1.0, sign_y=-1.0
+        self.vision_swap_xy = bool(self.settings.get('vision_swap_xy', True))
+        self.vision_sign_x = float(self.settings.get('vision_sign_x', -1.0))
+        self.vision_sign_y = float(self.settings.get('vision_sign_y', -1.0))
         self.lidar_min_range_m = float(self.settings.get('lidar_min_range_m', 0.22))
         self.lidar_max_range_m = float(self.settings.get('lidar_max_range_m', 2.2))
 
@@ -245,23 +332,62 @@ class ChassisFineTuner:
             started_at=now,
             observe_since=None,
             settle_until=0.0,
+            visual_samples=[],
+            last_vision_seq=None,
             history=[],
         )
         self.emit(event='CHASSIS_FINETUNE_START', mode=mode, work_id=work_id,
                   point_index=status['point_index'])
 
-    def _compute_visual_delta(self):
+    def _compute_visual_delta(self, act):
+        station = VISUAL_STATIONS.get(act['work_id'])
+        reference = None if self.visual_references is None else self.visual_references.get(station)
+        if (self.visual_references is not None and reference is None
+                and act['work_id'] not in self.legacy_visual_works):
+            return None, dict(reason='visual_reference_missing', station=station)
         state = self.fetch_vision()
-        px, source = extract_center_ring_px(state)
-        if px is None:
+        if reference is None:
+            px, source = extract_center_ring_px(state, acquired_not_before_s=act['observe_since'],
+                                                require_position_id=True)
+            sample = None if px is None else (px, self.reference_ring2_px)
+        else:
+            sample, source = _reference_sample(state, reference, act['observe_since'])
+        obs = (state or {}).get('ring_observation') or {}
+        seq = (obs.get('session_id'), obs.get('capture_epoch'), obs.get('source_sequence'))
+        stamp = obs.get('acquired_monotonic_s')
+        samples = act['visual_samples']
+        if sample is None:
+            samples.clear()
+            act['last_vision_seq'] = seq
             return None, dict(reason=source)
-        w_cur = self.origin_model.predict_world(px)
-        w_ref = self.origin_model.predict_world(self.reference_ring2_px)
-        dw = w_cur - w_ref
+        if seq == act['last_vision_seq']:
+            return None, dict(reason='waiting_new_frame', collected=len(samples))
+        if samples and (source != samples[-1][2] or seq[:2] != act['last_vision_seq'][:2]):
+            samples.clear()
+        act['last_vision_seq'] = seq
+        pixel, reference_px = sample
+        samples.append((float(stamp), pixel, source))
+        if len(samples) > self.visual_confirm_frames:
+            samples.pop(0)
+        if len(samples) < self.visual_confirm_frames:
+            return None, dict(reason='confirming_frames', collected=len(samples), required=self.visual_confirm_frames)
+        span_s = samples[-1][0] - samples[0][0]
+        pts = np.asarray([s[1] for s in samples], dtype=float)
+        jitter_px = float(np.ptp(pts, axis=0).max()) if len(pts) > 1 else 0.0
+        if self.visual_confirm_frames > 1 and (span_s < self.visual_confirm_span_s or jitter_px > self.visual_max_jitter_px):
+            return None, dict(reason='confirming_stability', span_s=round(span_s, 3), jitter_px=round(jitter_px, 2))
+        med_px = np.median(pts, axis=0)
+        dw = self.origin_model.predict_world(med_px) - self.origin_model.predict_world(reference_px)
         raw_x, raw_y = (float(dw[1]), float(dw[0])) if self.vision_swap_xy else (float(dw[0]), float(dw[1]))
         dx_mm = self.vision_sign_x * raw_x
         dy_mm = self.vision_sign_y * raw_y
-        return (dx_mm, dy_mm, 0.0), dict(ring_source=source, pixel=[round(px[0], 2), round(px[1], 2)])
+        return (dx_mm, dy_mm, 0.0), dict(
+            ring_source=source,
+            station=station,
+            pixel=med_px.round(2).tolist(),
+            confirm_frames=len(samples),
+            jitter_px=round(jitter_px, 2),
+        )
 
     def _compute_home_lidar_delta(self):
         template = self.home_templates.get(self.start_zone)
@@ -296,6 +422,8 @@ class ChassisFineTuner:
                 if act['saw_phase7']:
                     act['waiting_motion'] = False
                     act['observe_since'] = None
+                    act['visual_samples'].clear()
+                    act['last_vision_seq'] = None
                     act['settle_until'] = now + self.settle_after_move_s
                     return None
                 elif now - act['sent_at'] >= self.legacy_grace_s:
@@ -316,7 +444,7 @@ class ChassisFineTuner:
         if now < act['settle_until']:
             return None
 
-        if act['attempts'] >= self.max_attempts:
+        if act['mode'] != 'visual_ring2' and act['attempts'] >= self.max_attempts:
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
                 status='max_attempts_reached', attempts=act['attempts'], history=act['history'],
@@ -325,19 +453,38 @@ class ChassisFineTuner:
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
 
-        # 视觉微调前须等云台从 PREPARING 伸回拍照原点 (WAIT_VISION)，避免在云台收起态读到空图
+        # 仅只读检查云台状态（绝不下发任何云台动作指令）：若电控正在 PREPARING 则稍候
         if act['mode'] == 'visual_ring2' and hasattr(self.client, 'arm_status'):
             arm = self.client.arm_status()
+            if self.visual_references is not None:
+                offsets = (arm.get('z_cdeg'), arm.get('yaw_cdeg'), arm.get('reach_cdeg'))
+                limits = (ORIGIN_Z_TOLERANCE_CDEG, ORIGIN_HORIZONTAL_TOLERANCE_CDEG, ORIGIN_HORIZONTAL_TOLERANCE_CDEG)
+                if (arm.get('state_name') != 'WAIT_VISION' or not arm.get('origins_valid') or arm.get('fault') != 0
+                        or any(arm.get(key) != act[key] for key in ('route_id', 'point_index', 'work_id'))
+                        or any(not isinstance(p, (int, float)) or not abs(p) <= limit
+                               for p, limit in zip(offsets, limits))):
+                    act['visual_samples'].clear()
+                    act['observe_since'] = None
+                    if now - act['started_at'] < self.arm_prepare_timeout_s:
+                        return None
+                    result = dict(mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
+                                  status='skipped_no_observation', attempts=act['attempts'], history=act['history'],
+                                  meta=dict(reason='arm_photo_origin_unconfirmed'))
+                    self._active = None
+                    self.emit(event='CHASSIS_FINETUNE_DONE', **result)
+                    return result
             if arm.get('state_name') == 'PREPARING':
                 if now - act['started_at'] < self.arm_prepare_timeout_s:
                     return None
 
         if act['observe_since'] is None:
             act['observe_since'] = now
+            act['visual_samples'].clear()
+            act['last_vision_seq'] = None
 
         try:
             if act['mode'] == 'visual_ring2':
-                delta, meta = self._compute_visual_delta()
+                delta, meta = self._compute_visual_delta(act)
                 tol_mm, tol_yaw = self.visual_tolerance_mm, 999.0
             else:
                 delta, meta = self._compute_home_lidar_delta()
@@ -361,14 +508,16 @@ class ChassisFineTuner:
         dx_mm, dy_mm, dyaw_deg = delta
         norm_mm = math.hypot(dx_mm, dy_mm)
         if norm_mm <= tol_mm and abs(dyaw_deg) <= tol_yaw:
-            # 偏差已在容差内，发 (0, 0, 0, conf=1000) 通知电控把里程计重置为工位真值
-            self.client.vision(
-                act['route_id'], act['point_index'], act['work_id'],
-                dx_mm=0.0, dy_mm=0.0, dyaw_deg=0.0, confidence=1000,
-            )
+            reset = act['mode'] != 'visual_ring2' or (self.visual_references is None and self.visual_reset_odometry)
+            if reset:
+                self.client.vision(
+                    act['route_id'], act['point_index'], act['work_id'],
+                    dx_mm=0.0, dy_mm=0.0, dyaw_deg=0.0, confidence=1000,
+                )
             act['history'].append(dict(
                 attempt=act['attempts'], dx_mm=round(dx_mm, 2), dy_mm=round(dy_mm, 2),
-                dyaw_deg=round(dyaw_deg, 2), action='reset_odom_only', meta=meta,
+                dyaw_deg=round(dyaw_deg, 2),
+                action='reset_odom_only' if reset else 'aligned_without_odom_reset', meta=meta,
             ))
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
@@ -378,8 +527,18 @@ class ChassisFineTuner:
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
 
-        if (abs(dx_mm) > self.max_step_mm or abs(dy_mm) > self.max_step_mm
-                or abs(dyaw_deg) > self.max_yaw_deg):
+        if act['mode'] == 'visual_ring2' and act['attempts'] >= self.max_attempts:
+            result = dict(
+                mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
+                status='max_attempts_reached', attempts=act['attempts'], history=act['history'],
+                dx_mm=round(dx_mm, 2), dy_mm=round(dy_mm, 2), meta=meta,
+            )
+            self._active = None
+            self.emit(event='CHASSIS_FINETUNE_DONE', **result)
+            return result
+
+        if (act['mode'] != 'visual_ring2' and (abs(dx_mm) > self.max_step_mm or abs(dy_mm) > self.max_step_mm
+                                               or abs(dyaw_deg) > self.max_yaw_deg)):
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
                 status='skipped_out_of_safety_limit', attempts=act['attempts'],

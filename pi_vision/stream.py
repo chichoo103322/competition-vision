@@ -1311,8 +1311,10 @@ def main() -> None:
     parser.add_argument("--preview-fps", type=float, default=5.0, help="仅预览最大帧率，默认 5")
     parser.add_argument("--no-qr", action="store_true", help="关闭二维码检测")
     parser.add_argument("--materials", action="store_true", default=None, help="开启物料检测")
-    parser.add_argument('--ring-backend', choices=('hough', 'morphology'), default='hough')
+    parser.add_argument('--ring-backend', choices=('hough', 'morphology', 'placement'), default='hough')
     parser.add_argument('--ring-roi', type=int, nargs=4, metavar=('X', 'Y', 'W', 'H'))
+    parser.add_argument('--ring-allow-partial', action='store_true',
+                        help='仅在 placement 后端启用四边残缺圆弧拟合（供底盘微调）')
     parser.add_argument('--position-digits', action='store_true')
     parser.add_argument('--position-orientation', type=int, choices=(0, 90, 180, 270))
     parser.add_argument("--rings", action="store_true", default=None, help="开启圆环检测")
@@ -1357,6 +1359,10 @@ def main() -> None:
         parser.error('--position-digits requires an explicit --position-orientation')
     if args.ring_backend == 'morphology' and args.ring_roi is None:
         parser.error('--ring-backend morphology requires --ring-roi X Y W H')
+    if args.ring_backend == 'placement' and (args.ring_roi is None or not args.position_digits):
+        parser.error('--ring-backend placement requires --ring-roi X Y W H and --position-digits')
+    if args.ring_allow_partial and args.ring_backend != 'placement':
+        parser.error('--ring-allow-partial requires --ring-backend placement')
     for name in ('capture_timeout', 'result_timeout', 'qr_timeout', 'preview_timeout'):
         value = getattr(args, name)
         if not math.isfinite(value) or value <= 0:
@@ -1405,7 +1411,8 @@ def main() -> None:
                               material_center=args.material_center)
     from .pipeline import configure_ring_pipeline
     configure_ring_pipeline(pipeline, args.ring_backend, args.ring_roi,
-                            args.position_orientation if args.position_digits else None)
+                            args.position_orientation if args.position_digits else None,
+                            allow_clipped_arcs=args.ring_allow_partial)
     if args.material_roi:
         pipeline.set_material_roi(args.material_roi)
     if args.fast:

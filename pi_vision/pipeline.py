@@ -182,11 +182,12 @@ class VisionPipeline:
                 2,
             )
         for ring in rings or []:
-            cv2.circle(canvas, (ring.center_x, ring.center_y), 12, (255, 0, 0), 2)
+            center = (round(ring.center_x), round(ring.center_y))
+            cv2.circle(canvas, center, 12, (255, 0, 0), 2)
             cv2.putText(
                 canvas,
                 f"R{ring.ring_no}",
-                (ring.center_x + 14, ring.center_y),
+                (center[0] + 14, center[1]),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
                 (255, 0, 0),
@@ -195,10 +196,20 @@ class VisionPipeline:
         return canvas
 
 
-def configure_ring_pipeline(pipeline, backend='hough', roi=None, orientation=None):
+def configure_ring_pipeline(pipeline, backend='hough', roi=None, orientation=None,
+                            allow_clipped_arcs=False):
     """显式接入已有环/数字算法；不改变默认检测或颜色阈值。"""
-    if backend not in ('hough', 'morphology'):
+    if backend not in ('hough', 'morphology', 'placement'):
         raise ValueError('unknown ring backend')
+    if backend == 'placement':
+        if roi is None or orientation is None:
+            raise ValueError('placement requires explicit ring ROI and digit orientation')
+        from .detectors.morphology_ring_detector import RingRegionDetector
+        from .placement_rings import PlacementRings
+        pipeline.ring_detector = RingRegionDetector(
+            PlacementRings(roi[2:], orientation_degrees=orientation,
+                           allow_clipped_arcs=allow_clipped_arcs), roi)
+        return
     if backend == 'morphology':
         if roi is None:
             raise ValueError('morphology requires explicit original-image ring ROI')

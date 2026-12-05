@@ -11,6 +11,7 @@ from tools.arm_ring_trial import (
 from tools.arm_ring_label import RingLabelTrial
 from tools.arm_ring_height_probe import RingHeightProbe, SequentialRingHeightProbe
 from pi_vision.placement_rings import PlacementRings
+from pi_vision.pipeline import configure_ring_pipeline
 from test_arm_three_color_trial import Plant
 
 
@@ -27,6 +28,13 @@ def test_numbered_concentric_fit_independently_of_layout():
               for r in PlacementRings((1280, 720)).detect(image)}
     assert set(points) == set(layout)
     assert all(np.linalg.norm(np.subtract(points[n], layout[n])) < 1.5 for n in layout)
+
+    pipeline = SimpleNamespace()
+    configure_ring_pipeline(pipeline, 'placement', (120, 0, 1080, 720), 180)
+    assert pipeline.ring_detector.position_identity_enabled
+    fitted = {r.position_id: (r.center_x, r.center_y) for r in pipeline.ring_detector.detect(image)}
+    assert set(fitted) == set(layout)
+    assert all(np.linalg.norm(np.subtract(fitted[n], layout[n])) < 1.5 for n in layout)
 
 
 def test_digit_at_rotated_claw_view():
