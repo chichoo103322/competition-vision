@@ -166,7 +166,7 @@ def main(argv=None):
     settings.pop('home_lidar_template_path', None)
     url = settings.get('vision_state_url', 'http://127.0.0.1:8090/state')
     tuner = ChassisFineTuner(None, settings, fetch_vision=lambda: _http_get_json(url, timeout=.4))
-    if not tuner.origin_model or args.station not in (tuner.visual_references or {}):
+    if not tuner.origin_model or tuner.resolve_visual_reference(args.station)[0] is None:
         parser.error('the selected station requires a trained model and a saved visual reference')
     work_id = next(work for work, station in VISUAL_STATIONS.items() if station == args.station)
     output = Path(config['output_root'])

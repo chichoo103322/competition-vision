@@ -6,7 +6,7 @@
       "yaw_deg": 90
     },
     "heading_deg": 90,
-    "move_rpm": 20,
+    "move_rpm": 150,
     "turn_rpm": 15,
     "approach_rpm": 8,
     "approach_distance_mm": 120,
@@ -23,7 +23,7 @@
       "yaw_deg": null
     },
     "heading_deg": null,
-    "move_rpm": 20,
+    "move_rpm": 150,
     "turn_rpm": 15,
     "approach_rpm": 8,
     "approach_distance_mm": 120,

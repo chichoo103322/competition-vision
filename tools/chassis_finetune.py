@@ -28,6 +28,7 @@ VISUAL_STATIONS = {103: 'rough', 104: 'storage', 106: 'rough'}
 VISUAL_FINE_TUNE_WORKS = frozenset(VISUAL_STATIONS)
 HOME_FINE_TUNE_WORKS = frozenset({108})
 FINE_TUNE_PHASE = 7
+RING_LAYOUT_TOLERANCE_PX = 25.0
 
 
 def _http_get_json(url, timeout=1.5):
@@ -106,9 +107,28 @@ def extract_center_ring_px(vision_state, *, acquired_not_before_s, frame_center_
     return None, 'position_2_missing'
 
 
-def _reference_sample(state, reference, acquired_not_before_s):
-    """返回同编号环的原图观测及停车基准，完整环和残弧均可使用。"""
-    _, numbered, reason = _ring_points(state, acquired_not_before_s)
+def _select_unnumbered_reference_sample(valid_pts, reference):
+    """匹配三环基准的左右顺序与相对位置。单环和双环无法区分相邻编号。"""
+    if len(valid_pts) != 3:
+        return None, 'no_unique_numbered_ring'
+    ordered = sorted(reference['rings_px'].items(), key=lambda item: item[1][0])
+    observed = sorted(valid_pts, key=lambda point: point[0])
+    index = next(i for i, (number, _) in enumerate(ordered) if number == '2')
+    expected = np.asarray([point for _, point in ordered])
+    if np.any(np.diff(expected[:, 0]) <= 2 * RING_LAYOUT_TOLERANCE_PX):
+        return None, 'ring_layout_mismatch'
+    offsets = np.asarray(observed) - expected
+    # Only compare translations from the same settled photo pose. This
+    # tolerance is the agreement of the three centers, not a motion limit.
+    spread = np.linalg.norm(offsets - offsets[index], axis=1)
+    if np.any(spread > RING_LAYOUT_TOLERANCE_PX):
+        return None, 'ring_layout_mismatch'
+    return (observed[index], ordered[index][1]), 'partial_three_ring_geometry'
+
+
+def _reference_sample(state, reference, acquired_not_before_s, *, allow_partial_rings=True):
+    """返回同编号环的原图观测及停车基准；无编号残弧时可按拟合圆心兜底。"""
+    valid_pts, numbered, reason = _ring_points(state, acquired_not_before_s)
     if reason:
         return None, reason
     preview = state.get('preview') or {}
@@ -120,6 +140,11 @@ def _reference_sample(state, reference, acquired_not_before_s):
     for number in (2, 1, 3):
         if len(numbered[number]) == 1:
             return (numbered[number][0], reference['rings_px'][str(number)]), f'position_{number}'
+    if any(len(pts) > 1 for pts in numbered.values()):
+        return None, 'no_unique_numbered_ring'
+    fitted_centers = {'independent_concentric_circle_fit', 'partial_concentric_arc_fit'}
+    if allow_partial_rings and all(r.get('center_method') in fitted_centers for r in state['rings']):
+        return _select_unnumbered_reference_sample(valid_pts, reference)
     return None, 'no_unique_numbered_ring'
 
 
@@ -258,9 +283,12 @@ class ChassisFineTuner:
         self.reference_ring2_px = tuple(float(v) for v in self.settings.get('reference_ring2_px', (685.0, 560.0)))
         reference_path = self.settings.get('visual_reference_path')
         self.visual_references = _load_visual_references(reference_path) if reference_path else None
+        # A station may explicitly share a reference until its own is calibrated.
+        self.visual_reference_fallbacks = dict(self.settings.get('visual_reference_fallbacks', {}))
+        self.allow_partial_rings = bool(self.settings.get('allow_partial_rings', True))
         # Older commissioned station targets can coexist with a new per-station reference.
         self.legacy_visual_works = set(self.settings.get('legacy_visual_works', ()))
-        self.visual_tolerance_mm = float(self.settings.get('visual_tolerance_mm', 6.0))
+        self.visual_tolerance_mm = float(self.settings.get('visual_tolerance_mm', 3.5))
         self.visual_reset_odometry = self.settings.get('visual_reset_odometry', True)
         if type(self.visual_reset_odometry) is not bool:
             raise ValueError('visual_reset_odometry must be boolean')
@@ -273,12 +301,12 @@ class ChassisFineTuner:
         self.legacy_grace_s = float(self.settings.get('legacy_grace_s', 0.45))
         self.observe_timeout_s = float(self.settings.get('observe_timeout_s', 4.0))
         self.arm_prepare_timeout_s = float(self.settings.get('arm_prepare_timeout_s', 12.0))
-        self.settle_after_move_s = float(self.settings.get('settle_after_move_s', 0.5))
+        self.settle_after_move_s = float(self.settings.get('settle_after_move_s', 0.65))
         self.arrival_tolerance_mm = float(self.settings.get('arrival_tolerance_mm', 150.0))
         # 多帧中值确认参数（与云台 RingObserver 一致，抑制单帧抖动）
         self.visual_confirm_frames = max(1, int(self.settings.get('visual_confirm_frames', 3)))
         self.visual_confirm_span_s = float(self.settings.get('visual_confirm_span_s', 0.12))
-        self.visual_max_jitter_px = float(self.settings.get('visual_max_jitter_px', 4.0))
+        self.visual_max_jitter_px = float(self.settings.get('visual_max_jitter_px', 2.5))
 
         # 相机世界坐标系(云台原点伸出+wx朝车体正右侧-Y、+wy朝车尾-X)到车体(dx_forward, dy_left)的默认映射：
         # dx_body = -dw_y, dy_body = -dw_x，即 swap_xy=True, sign_x=-1.0, sign_y=-1.0
@@ -339,19 +367,37 @@ class ChassisFineTuner:
         self.emit(event='CHASSIS_FINETUNE_START', mode=mode, work_id=work_id,
                   point_index=status['point_index'])
 
+    def resolve_visual_reference(self, station):
+        if self.visual_references is None or station is None:
+            return None, None
+        if station in self.visual_references:
+            return self.visual_references[station], station
+        fallback = self.visual_reference_fallbacks.get(station)
+        if fallback and fallback in self.visual_references:
+            return self.visual_references[fallback], fallback
+        return None, None
+
     def _compute_visual_delta(self, act):
         station = VISUAL_STATIONS.get(act['work_id'])
-        reference = None if self.visual_references is None else self.visual_references.get(station)
+        reference, reference_station = self.resolve_visual_reference(station)
         if (self.visual_references is not None and reference is None
                 and act['work_id'] not in self.legacy_visual_works):
             return None, dict(reason='visual_reference_missing', station=station)
         state = self.fetch_vision()
         if reference is None:
-            px, source = extract_center_ring_px(state, acquired_not_before_s=act['observe_since'],
-                                                require_position_id=True)
+            px, source = extract_center_ring_px(
+                state,
+                acquired_not_before_s=act['observe_since'],
+                require_position_id=True,
+            )
             sample = None if px is None else (px, self.reference_ring2_px)
         else:
-            sample, source = _reference_sample(state, reference, act['observe_since'])
+            sample, source = _reference_sample(
+                state,
+                reference,
+                act['observe_since'],
+                allow_partial_rings=self.allow_partial_rings,
+            )
         obs = (state or {}).get('ring_observation') or {}
         seq = (obs.get('session_id'), obs.get('capture_epoch'), obs.get('source_sequence'))
         stamp = obs.get('acquired_monotonic_s')
@@ -381,13 +427,16 @@ class ChassisFineTuner:
         raw_x, raw_y = (float(dw[1]), float(dw[0])) if self.vision_swap_xy else (float(dw[0]), float(dw[1]))
         dx_mm = self.vision_sign_x * raw_x
         dy_mm = self.vision_sign_y * raw_y
-        return (dx_mm, dy_mm, 0.0), dict(
+        meta = dict(
             ring_source=source,
             station=station,
             pixel=med_px.round(2).tolist(),
             confirm_frames=len(samples),
             jitter_px=round(jitter_px, 2),
         )
+        if reference_station is not None:
+            meta['reference_station'] = reference_station
+        return (dx_mm, dy_mm, 0.0), meta
 
     def _compute_home_lidar_delta(self):
         template = self.home_templates.get(self.start_zone)
@@ -508,7 +557,9 @@ class ChassisFineTuner:
         dx_mm, dy_mm, dyaw_deg = delta
         norm_mm = math.hypot(dx_mm, dy_mm)
         if norm_mm <= tol_mm and abs(dyaw_deg) <= tol_yaw:
-            reset = act['mode'] != 'visual_ring2' or (self.visual_references is None and self.visual_reset_odometry)
+            source = str(meta.get('ring_source', ''))
+            confirmed_source = source.startswith('position_')
+            reset = act['mode'] != 'visual_ring2' or (self.visual_reset_odometry and confirmed_source)
             if reset:
                 self.client.vision(
                     act['route_id'], act['point_index'], act['work_id'],
@@ -526,6 +577,27 @@ class ChassisFineTuner:
             self._active = None
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
+
+        if act['mode'] == 'visual_ring2' and act['history']:
+            prev = act['history'][-1]
+            if prev.get('action') == 'sent_vision_finetune':
+                stalled = []
+                for axis, prev_val, cur_val in (('x', prev['dx_mm'], dx_mm), ('y', prev['dy_mm'], dy_mm)):
+                    if (abs(prev_val) >= 15.0 and prev_val * cur_val > 0
+                            and abs(prev_val - cur_val) <= max(3.0, 0.15 * abs(prev_val))):
+                        stalled.append(axis)
+                if stalled:
+                    meta = dict(meta, stalled_axes=stalled)
+                    unaligned_axes = [a for a, v in (('x', dx_mm), ('y', dy_mm)) if abs(v) > tol_mm]
+                    if unaligned_axes and all(a in stalled for a in unaligned_axes):
+                        result = dict(
+                            mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
+                            status='controller_axis_stalled', attempts=act['attempts'], history=act['history'],
+                            dx_mm=round(dx_mm, 2), dy_mm=round(dy_mm, 2), meta=meta,
+                        )
+                        self._active = None
+                        self.emit(event='CHASSIS_FINETUNE_DONE', **result)
+                        return result
 
         if act['mode'] == 'visual_ring2' and act['attempts'] >= self.max_attempts:
             result = dict(

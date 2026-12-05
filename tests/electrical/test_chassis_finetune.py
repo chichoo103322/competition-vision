@@ -82,7 +82,7 @@ def test_station_reference_can_use_either_outer_ring_and_prefers_ring_two(tmp_pa
     path = tmp_path / 'reference.json'
     path.write_text(json.dumps(dict(schema_version=1, stations={'storage': reference})), encoding='utf-8')
     settings = dict(visual_reference_path=str(path), visual_confirm_frames=1, max_step_mm=1,
-                    visual_reset_odometry=True)
+                    visual_reset_odometry=False)
     sent = []
 
     class Client:
@@ -114,12 +114,28 @@ def test_station_reference_can_use_either_outer_ring_and_prefers_ring_two(tmp_pa
     tuner.start(status)
     assert tuner._compute_visual_delta(dict(tuner._active, observe_since=100.0))[1]['reason'] == 'no_unique_numbered_ring'
 
-    tuner.fetch_vision = lambda: frame((2, 672.12, 511.39))
-    tuner.start(dict(status, work_id=103))
-    assert tuner._compute_visual_delta(dict(tuner._active, observe_since=100.0))[1]['reason'] == 'visual_reference_missing'
+    # 显式配置后，103/106 可共用 storage 的 1/2/3 号环基准。
+    tuner.visual_reference_fallbacks = {'rough': 'storage'}
+    for work_id, ring_num in ((103, 1), (106, 3)):
+        x, y = reference['rings_px'][str(ring_num)]
+        tuner.fetch_vision = lambda x=x, y=y, ring_num=ring_num: frame((ring_num, x, y))
+        station = dict(status, work_id=work_id)
+        tuner.start(station)
+        result = tuner.poll(station)
+        assert result['status'] == 'aligned'
+        assert result['history'][0]['meta']['ring_source'] == f'position_{ring_num}'
+        assert result['history'][0]['meta']['reference_station'] == 'storage'
     assert not tuner.handles(107)
 
-    route_tuner = ChassisFineTuner(Client(), dict(settings, legacy_visual_works=[103, 106],
+    # 显式关闭 visual_reference_fallbacks 时仍返回 visual_reference_missing，并支持 legacy_visual_works 兼容
+    strict_tuner = ChassisFineTuner(Client(), dict(settings, visual_reference_fallbacks={}),
+                                    origin_model=model, clock=lambda: 100.0)
+    strict_tuner.fetch_vision = lambda: frame((2, 672.12, 511.39))
+    strict_tuner.start(dict(status, work_id=103))
+    assert strict_tuner._compute_visual_delta(dict(strict_tuner._active, observe_since=100.0))[1]['reason'] == 'visual_reference_missing'
+
+    route_tuner = ChassisFineTuner(Client(), dict(settings, visual_reference_fallbacks={},
+                                                 legacy_visual_works=[103, 106],
                                                  reference_ring2_px=[640, 360]),
                                   origin_model=model, clock=lambda: 100.0)
     route_tuner.fetch_vision = lambda: frame((2, 640, 360))
@@ -476,7 +492,7 @@ def test_chassis_finetuner_adjusts_from_numbered_partial_ring():
     assert result['attempts'] == 2
     assert sent[-1] == (0.0, 0.0, 0.0, 1000)
 
-    # 无编号残弧即使落在 2 号环的基准处，也不能判定对齐或触发运动。
+    # 缺少三环标定时，无编号残弧不能判定对齐或发位移。
     sent.clear()
     tuner2 = ChassisFineTuner(
         FakeClient(),
@@ -496,3 +512,141 @@ def test_chassis_finetuner_adjusts_from_numbered_partial_ring():
     assert res2 is not None and res2['status'] == 'skipped_no_observation'
     assert res2['meta']['reason'] == 'position_2_missing'
     assert sent == []
+    # 显式关闭 allow_partial_rings=False 时，无编号残弧保持拒动。
+    tuner_strict = ChassisFineTuner(
+        FakeClient(),
+        {'reference_ring2_px': [685.0, 560.0], 'visual_confirm_frames': 1,
+         'observe_timeout_s': 0, 'allow_partial_rings': False},
+        fetch_vision=tuner2.fetch_vision,
+        origin_model=model, clock=lambda: 100.0,
+    )
+    tuner_strict.start(status)
+    res_strict = tuner_strict.poll(status)
+    assert res_strict is not None and res_strict['status'] == 'skipped_no_observation'
+    assert res_strict['meta']['reason'] == 'position_2_missing'
+    assert sent == []
+
+
+def test_station_reference_requires_a_matching_layout_for_unnumbered_partial_rings(tmp_path):
+    model = _load_model()
+    reference = dict(resolution=[1280, 720], camera_source=model.camera_source,
+                     rings_px={'1': [297.74, 516.95], '2': [672.12, 511.39], '3': [1054.10, 504.39]})
+    path = tmp_path / 'reference.json'
+    path.write_text(json.dumps(dict(schema_version=1, stations={'storage': reference})), encoding='utf-8')
+    sent = []
+
+    class Client:
+        def vision(self, route_id, point_index, work_id, *, dx_mm, dy_mm, dyaw_deg, confidence):
+            sent.append((work_id, dx_mm, dy_mm, confidence))
+            return {'code': 0}
+
+    def make_unnumbered_frame(*coords, seq=1):
+        return {
+            'position_identity_enabled': True,
+            'camera_source': model.camera_source,
+            'preview': {'source_width': 1280, 'source_height': 720},
+            'ring_observation': {'valid': True, 'source_sequence': seq, 'acquired_monotonic_s': 100.0},
+            'rings': [
+                {'position_id': None, 'position_status': 'unreadable',
+                 'center_x': cx, 'center_y': cy, 'center_method': 'partial_concentric_arc_fit'}
+                for cx, cy in coords
+            ],
+        }
+
+    tuner = ChassisFineTuner(
+        Client(),
+        {'visual_reference_path': str(path), 'visual_confirm_frames': 1, 'observe_timeout_s': 0,
+         'visual_reference_fallbacks': {'rough': 'storage'}},
+        origin_model=model, clock=lambda: 100.0,
+    )
+    assert tuner.resolve_visual_reference('rough')[1] == 'storage'
+
+    for work_id, points, reason in (
+        (103, [(672.0, 20.0)], 'no_unique_numbered_ring'),
+        (104, [(310.0, 480.0), (685.0, 475.0)], 'no_unique_numbered_ring'),
+        (106, [(145.2, 677.4), (556.1, 686.9), (892.0, 660.6)], 'ring_layout_mismatch'),
+    ):
+        status = dict(route_id=9, point_index=4, work_id=work_id, state=3, phase=4)
+        tuner.fetch_vision = lambda: make_unnumbered_frame(*points)
+        tuner.start(status)
+        result = tuner.poll(status)
+        assert result['status'] == 'skipped_no_observation'
+        assert result['meta']['reason'] == reason
+    assert sent == []
+
+    # 上一轮实车粗加工的拟合圆心。任意一只读到标签都可直接定位；三只都没标签时可核对布局。
+    points = [(145.24, 674.63), (512.36, 674.08), (891.92, 659.78)]
+    for work_id in (103, 104, 106):
+        status = dict(route_id=9, point_index=4, work_id=work_id, state=3, phase=4)
+        tuner.fetch_vision = lambda: make_unnumbered_frame(*points[::-1])
+        tuner.start(status)
+        assert tuner.poll(status) is None
+        assert sent[-1][0] == work_id and sent[-1][3] == 800
+        meta = tuner._active['history'][-1]['meta']
+        assert meta['ring_source'] == 'partial_three_ring_geometry'
+        assert meta['reference_station'] == 'storage'
+
+
+def test_chassis_finetuner_stops_early_on_stalled_axis_and_supports_opt_in_ref_odom_reset(tmp_path):
+    model = _load_model()
+    reference = dict(resolution=[1280, 720], camera_source=model.camera_source,
+                     rings_px={'1': [297.74, 516.95], '2': [672.12, 511.39], '3': [1054.10, 504.39]})
+    path = tmp_path / 'reference.json'
+    path.write_text(json.dumps(dict(schema_version=1, stations={'storage': reference})), encoding='utf-8')
+    sent = []
+
+    class Client:
+        def vision(self, route_id, point_index, work_id, *, dx_mm, dy_mm, dyaw_deg, confidence):
+            sent.append((work_id, dx_mm, dy_mm, confidence))
+            return {'code': 0}
+
+    def make_frame(px, py, seq):
+        return dict(
+            _ring_state(now[0], (2, px, py), seq=seq),
+            camera_source=model.camera_source,
+            preview=dict(source_width=1280, source_height=720),
+        )
+
+    # 1. 复现 106 顶到电控 X 轴限幅：下发 ~51mm 后 X 轴几乎未动，Y 轴已收敛 -> 立即报 controller_axis_stalled
+    now = [100.0]
+    frames = [(548.0, 539.0, 1), (546.5, 514.0, 2)]
+    idx = [0]
+    tuner = ChassisFineTuner(
+        Client(),
+        {'visual_reference_path': str(path), 'visual_reference_fallbacks': {'rough': 'storage'},
+         'visual_confirm_frames': 1, 'visual_tolerance_mm': 3.5, 'max_attempts': 3,
+         'settle_after_move_s': 0.1},
+        fetch_vision=lambda: make_frame(*frames[idx[0]]),
+        origin_model=model, clock=lambda: now[0],
+    )
+    status = dict(route_id=9, point_index=9, work_id=106, state=3, phase=4)
+    tuner.start(status)
+    assert tuner.poll(status) is None
+    assert len(sent) == 1 and sent[0][3] == 800
+    now[0] = 101.0
+    assert tuner.poll(dict(status, phase=7)) is None
+    now[0] = 101.5
+    assert tuner.poll(dict(status, phase=4)) is None
+    now[0] = 102.0
+    idx[0] = 1
+    res = tuner.poll(status)
+    assert res is not None and res['status'] == 'controller_axis_stalled'
+    assert res['attempts'] == 1
+    assert res['meta']['stalled_axes'] == ['x']
+    assert len(sent) == 1
+
+    # 2. 开启 visual_reset_odometry=True 时，启用分站基准后唯一编号环对齐也会发 confidence=1000 回锚
+    sent.clear()
+    tuner_reset = ChassisFineTuner(
+        Client(),
+        {'visual_reference_path': str(path), 'visual_confirm_frames': 1,
+         'visual_reset_odometry': True},
+        fetch_vision=lambda: make_frame(672.12, 511.39, 10),
+        origin_model=model, clock=lambda: 100.0,
+    )
+    status_104 = dict(route_id=9, point_index=6, work_id=104, state=3, phase=4)
+    tuner_reset.start(status_104)
+    res_reset = tuner_reset.poll(status_104)
+    assert res_reset['status'] == 'aligned'
+    assert res_reset['history'][0]['action'] == 'reset_odom_only'
+    assert sent == [(104, 0.0, 0.0, 1000)]
