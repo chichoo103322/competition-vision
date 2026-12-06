@@ -125,7 +125,9 @@ def test_station_reference_can_use_either_outer_ring_and_prefers_ring_two(tmp_pa
         assert result['status'] == 'aligned'
         assert result['history'][0]['meta']['ring_source'] == f'position_{ring_num}'
         assert result['history'][0]['meta']['reference_station'] == 'storage'
-    assert not tuner.handles(107)
+    assert tuner.handles(107)
+    tuner.start(dict(status, work_id=107))
+    assert tuner.poll(dict(status, work_id=107))['status'] == 'skipped_no_task_code'
 
     # 显式关闭 visual_reference_fallbacks 时仍返回 visual_reference_missing，并支持 legacy_visual_works 兼容
     strict_tuner = ChassisFineTuner(Client(), dict(settings, visual_reference_fallbacks={}),
@@ -650,3 +652,128 @@ def test_chassis_finetuner_stops_early_on_stalled_axis_and_supports_opt_in_ref_o
     assert res_reset['status'] == 'aligned'
     assert res_reset['history'][0]['action'] == 'reset_odom_only'
     assert sent == [(104, 0.0, 0.0, 1000)]
+
+
+def test_stack_107_uses_qr_task_code_top_face_rim_hint_and_2_1_3_fallback(tmp_path):
+    """验证 107 按前两组任务码定位 2→1→3 号环物料圆顶、残弧提示拉回及无任务码跳过。"""
+    from tools.chassis_finetune import stack_target_colors_from_task
+
+    qr = {'confirmed': True, 'route_id': 9, 'raw': '123+312+321+213'}
+    assert stack_target_colors_from_task(qr, route_id=9) == [(2, 3), (1, 2), (3, 1)]
+    assert stack_target_colors_from_task(None, route_id=9) is None
+    assert stack_target_colors_from_task({'confirmed': False, 'raw': '123+312+321+213'}) is None
+
+    model = _load_model()
+    reference = dict(resolution=[1280, 720], camera_source=model.camera_source,
+                     rings_px={'1': [297.74, 516.95], '2': [672.12, 511.39], '3': [1054.10, 504.39]})
+    path = tmp_path / 'reference.json'
+    path.write_text(json.dumps(dict(schema_version=1, stations={'storage': reference})), encoding='utf-8')
+
+    sent = []
+    selected_colors = []
+    active_color = [None]
+
+    class Client:
+        def vision(self, route_id, point_index, work_id, *, dx_mm, dy_mm, dyaw_deg, confidence):
+            sent.append((work_id, dx_mm, dy_mm, confidence))
+            return {'code': 0}
+
+    def select_color(color_id):
+        selected_colors.append(color_id)
+        active_color[0] = color_id
+        return {'ok': True}
+
+    def mat_state(acquired_s, seq, *, materials=(), hint=None, status='no_target'):
+        return {
+            'camera_source': model.camera_source,
+            'preview': {'source_width': 1280, 'source_height': 720},
+            'material_search_color': active_color[0],
+            'material_localization_status': status,
+            'material_observation': {'valid': True, 'status': 'ok', 'source_sequence': seq,
+                                     'acquired_monotonic_s': acquired_s},
+            'materials': list(materials),
+            'material_view_hint': hint,
+        }
+
+    # 1. 残弧提示 (material_view_hint) 拉回 -> 完整圆顶 (top_face_ellipse_center) 收敛并回锚
+    now = [100.0]
+    seq = [0]
+    phase_step = [0]
+
+    def fetch_rim_then_top():
+        seq[0] += 1
+        if phase_step[0] == 0:
+            return mat_state(
+                now[0], seq[0],
+                hint={'color_id': 3, 'source_sequence': seq[0], 'pixel': [672.12, 120.0]},
+                status='clipped_region_no_complete_rim',
+            )
+        return mat_state(
+            now[0], seq[0],
+            materials=[{'color_id': 3, 'point_kind': 'top_face_ellipse_center',
+                        'center_x': 672.12, 'center_y': 511.39}],
+            status='ok',
+        )
+
+    tuner = ChassisFineTuner(
+        Client(),
+        {'visual_reference_path': str(path), 'visual_confirm_frames': 1,
+         'visual_reset_odometry': True, 'settle_after_move_s': 0.1,
+         'stack_color_switch_timeout_s': 1.0},
+        fetch_vision=fetch_rim_then_top, select_material_color=select_color,
+        origin_model=model, clock=lambda: now[0],
+    )
+    status_107 = dict(route_id=9, point_index=15, work_id=107, state=3, phase=4)
+    tuner.start(status_107, qr_result=qr)
+    # 第一次 poll 切换到 2 号环对应颜色 3
+    assert tuner.poll(status_107) is None
+    assert selected_colors == [3]
+    # 第二次 poll 用残弧提示下发底盘微调 (confidence=800)
+    now[0] = 100.2
+    assert tuner.poll(status_107) is None
+    assert len(sent) == 1 and sent[0][0] == 107 and sent[0][3] == 800
+    assert tuner._active['history'][-1]['meta']['ring_source'] == 'material_rim_hint_pos_2_color_3'
+    # 走完 phase=7 -> phase=4，复拍看到完整圆顶 -> aligned 并发送 confidence=1000
+    now[0] = 101.0
+    assert tuner.poll(dict(status_107, phase=7)) is None
+    now[0] = 101.5
+    assert tuner.poll(dict(status_107, phase=4)) is None
+    now[0] = 102.0
+    phase_step[0] = 1
+    res = tuner.poll(status_107)
+    assert res is not None and res['status'] == 'aligned'
+    assert res['history'][-1]['action'] == 'reset_odom_only'
+    assert res['history'][-1]['meta']['ring_source'] == 'material_top_face_pos_2_color_3'
+    assert sent[-1] == (107, 0.0, 0.0, 1000)
+
+    # 2. 2 号环对应颜色 (3) 看不到 -> 超时后自动切到 1 号环对应颜色 (2) 用 1 号基准对齐
+    sent.clear()
+    selected_colors.clear()
+    active_color[0] = None
+    now[0] = 200.0
+
+    def fetch_only_pos1():
+        seq[0] += 1
+        if active_color[0] == 2:
+            return mat_state(
+                now[0], seq[0],
+                materials=[{'color_id': 2, 'point_kind': 'top_face_ellipse_center',
+                            'center_x': 297.74, 'center_y': 516.95}],
+                status='ok',
+            )
+        return mat_state(now[0], seq[0], status='requested_color_not_seen')
+
+    tuner.fetch_vision = fetch_only_pos1
+    tuner.start(status_107, qr_result=qr)
+    assert tuner.poll(status_107) is None  # 切到颜色 3 (2 号环)
+    assert selected_colors == [3]
+    now[0] = 201.2
+    assert tuner.poll(status_107) is None  # 超过 1.0s 未看到颜色 3 -> 切到 1 号环
+    now[0] = 201.3
+    assert tuner.poll(status_107) is None  # 切到颜色 2 (1 号环)
+    assert selected_colors == [3, 2]
+    now[0] = 201.4
+    res2 = tuner.poll(status_107)
+    assert res2 is not None and res2['status'] == 'aligned'
+    assert res2['history'][-1]['meta']['ring_source'] == 'material_top_face_pos_1_color_2'
+    assert res2['history'][-1]['meta']['position_id'] == 1

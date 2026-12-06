@@ -107,6 +107,7 @@ def wait_ready_key(client, health, state, emit, *, cancelled=lambda: False, slee
     while not cancelled():
         state('WAIT_CONTROLLER', message='等待电控通信和传感器就绪；恢复后须按新键')
         try:
+            last_stopped_fault_tick = None
             while not cancelled():
                 try:
                     status = client.status()
@@ -114,6 +115,11 @@ def wait_ready_key(client, health, state, emit, *, cancelled=lambda: False, slee
                     sleep(.2)
                     continue
                 if not controller_idle(status):
+                    if (status.get('state') == 5 and status.get('fault')
+                            and not status.get('chassis_fault')):
+                        last_stopped_fault_tick = status['tick']
+                    else:
+                        last_stopped_fault_tick = None
                     sleep(.2)
                     continue
                 if health():
@@ -121,9 +127,16 @@ def wait_ready_key(client, health, state, emit, *, cancelled=lambda: False, slee
                 sleep(.2)
             if cancelled():
                 raise InterruptedError('standby stopped')
+            baseline = status['tick']
+            if (last_stopped_fault_tick is not None
+                    and new_tick(status['tick'], last_stopped_fault_tick)
+                    and ((status['tick'] - last_stopped_fault_tick) & 0xffffffff) <= 2000):
+                # 按下 KEY1/KEY0 会先清掉 STM32 的 STOPPED(fault=5) 再发 START_AREA；
+                # 保留故障清除前的 tick 作为基准，避免把触发恢复的这第一下新按键误判为旧键。
+                baseline = last_stopped_fault_tick
             state('READY', message='就绪：KEY1区1、KEY0区2；请按下并松开一次',
                   controller_tick=status['tick'])
-            selection = wait_fresh_key(client, status['tick'], health, emit,
+            selection = wait_fresh_key(client, baseline, health, emit,
                                        cancelled=cancelled, sleep=sleep)
             return client, selection
         except (TimeoutError, StandbyRearm) as exc:

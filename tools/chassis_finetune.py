@@ -14,10 +14,12 @@ import json
 import math
 from pathlib import Path
 import time
-from urllib.request import urlopen
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 import numpy as np
 
+from pi_vision.task_confirmation import parse_competition_task
 from tools.arm_ring_predict import (
     ORIGIN_HORIZONTAL_TOLERANCE_CDEG,
     ORIGIN_Z_TOLERANCE_CDEG,
@@ -26,6 +28,8 @@ from tools.arm_ring_predict import (
 
 VISUAL_STATIONS = {103: 'rough', 104: 'storage', 106: 'rough'}
 VISUAL_FINE_TUNE_WORKS = frozenset(VISUAL_STATIONS)
+STACK_VISUAL_STATIONS = {107: 'storage'}
+STACK_FINE_TUNE_WORKS = frozenset(STACK_VISUAL_STATIONS)
 HOME_FINE_TUNE_WORKS = frozenset({108})
 FINE_TUNE_PHASE = 7
 RING_LAYOUT_TOLERANCE_PX = 25.0
@@ -34,6 +38,35 @@ RING_LAYOUT_TOLERANCE_PX = 25.0
 def _http_get_json(url, timeout=1.5):
     with urlopen(url, timeout=timeout) as resp:
         return json.loads(resp.read().decode('utf-8'))
+
+
+def _http_post_json(url, payload, timeout=1.5):
+    body = json.dumps(payload).encode('utf-8')
+    req = Request(url, data=body, method='POST', headers={'Content-Type': 'application/json'})
+    with urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _derive_material_target_url(vision_state_url):
+    parts = urlsplit(vision_state_url)
+    return urlunsplit((parts.scheme, parts.netloc, '/material-target', '', ''))
+
+
+def stack_target_colors_from_task(qr_result, *, route_id=None):
+    """按前两组任务码 (group1 颜色 + group2 位置) 返回第二轮暂存区 107 的对齐顺序 [(2, c2), (1, c1), (3, c3)]。"""
+    if not isinstance(qr_result, dict) or qr_result.get('confirmed') is not True:
+        return None
+    if route_id is not None and qr_result.get('route_id') is not None and qr_result.get('route_id') != route_id:
+        return None
+    raw = qr_result.get('raw') or qr_result.get('text')
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        code = parse_competition_task(raw)
+    except ValueError:
+        return None
+    pos_to_color = {int(pos): int(color) for color, pos in zip(code.group1, code.group2)}
+    return [(pos, pos_to_color[pos]) for pos in (2, 1, 3)]
 
 
 def _wrap_deg(angle_deg):
@@ -264,7 +297,7 @@ class ChassisFineTuner:
     """底盘到站微调控制器（用于 electrical_route_test.run_closed_loop，零机械臂抓放动作）。"""
 
     def __init__(self, client, settings, *, start_zone=1,
-                 fetch_vision=None, fetch_lidar=None,
+                 fetch_vision=None, fetch_lidar=None, select_material_color=None,
                  origin_model=None, home_templates=None,
                  emit=lambda **_: None, clock=time.monotonic):
         self.client = client
@@ -275,10 +308,15 @@ class ChassisFineTuner:
 
         self.vision_url = self.settings.get('vision_state_url', 'http://127.0.0.1:8090/state')
         self.lidar_url = self.settings.get('lidar_state_url', 'http://127.0.0.1:8766/state')
+        self.material_target_url = self.settings.get('material_target_url') or _derive_material_target_url(self.vision_url)
         self.fetch_vision = fetch_vision or (lambda: _http_get_json(self.vision_url))
         self.fetch_lidar = fetch_lidar or (lambda: _http_get_json(self.lidar_url))
+        self.select_material_color = select_material_color or (
+            lambda color_id: _http_post_json(self.material_target_url, {'color_id': int(color_id)})
+        )
 
         self.visual_works = set(self.settings.get('visual_works', sorted(VISUAL_FINE_TUNE_WORKS)))
+        self.stack_visual_works = set(self.settings.get('stack_visual_works', sorted(STACK_FINE_TUNE_WORKS)))
         self.home_works = set(self.settings.get('home_works', sorted(HOME_FINE_TUNE_WORKS)))
         self.reference_ring2_px = tuple(float(v) for v in self.settings.get('reference_ring2_px', (685.0, 560.0)))
         reference_path = self.settings.get('visual_reference_path')
@@ -286,6 +324,10 @@ class ChassisFineTuner:
         # A station may explicitly share a reference until its own is calibrated.
         self.visual_reference_fallbacks = dict(self.settings.get('visual_reference_fallbacks', {}))
         self.allow_partial_rings = bool(self.settings.get('allow_partial_rings', True))
+        self.stack_color_switch_timeout_s = float(self.settings.get('stack_color_switch_timeout_s', 1.2))
+        raw_stack_ref = self.settings.get('stack_reference_px')
+        self.stack_reference_px = ({str(k): [float(v[0]), float(v[1])] for k, v in raw_stack_ref.items()}
+                                   if isinstance(raw_stack_ref, dict) else None)
         # Older commissioned station targets can coexist with a new per-station reference.
         self.legacy_visual_works = set(self.settings.get('legacy_visual_works', ()))
         self.visual_tolerance_mm = float(self.settings.get('visual_tolerance_mm', 3.5))
@@ -338,16 +380,25 @@ class ChassisFineTuner:
         self._active = None
 
     def handles(self, work_id):
-        if work_id in self.visual_works and self.origin_model is not None:
+        if (work_id in self.visual_works or work_id in self.stack_visual_works) and self.origin_model is not None:
             return True
         if work_id in self.home_works and self.start_zone in self.home_templates:
             return True
         return False
 
-    def start(self, status):
+    def start(self, status, qr_result=None):
         work_id = status['work_id']
-        mode = 'visual_ring2' if work_id in self.visual_works else 'home_lidar_icp'
+        if work_id in self.visual_works:
+            mode = 'visual_ring2'
+        elif work_id in self.stack_visual_works:
+            mode = 'visual_stack_material'
+        else:
+            mode = 'home_lidar_icp'
         now = self.clock()
+        stack_candidates = (
+            stack_target_colors_from_task(qr_result, route_id=status.get('route_id'))
+            if mode == 'visual_stack_material' else None
+        )
         self._active = dict(
             route_id=status['route_id'],
             point_index=status['point_index'],
@@ -362,10 +413,15 @@ class ChassisFineTuner:
             settle_until=0.0,
             visual_samples=[],
             last_vision_seq=None,
+            stack_candidates=stack_candidates,
+            stack_candidate_idx=0,
+            stack_color_selected=None,
+            stack_candidate_since=None,
             history=[],
         )
         self.emit(event='CHASSIS_FINETUNE_START', mode=mode, work_id=work_id,
-                  point_index=status['point_index'])
+                  point_index=status['point_index'],
+                  stack_candidates=stack_candidates if mode == 'visual_stack_material' else None)
 
     def resolve_visual_reference(self, station):
         if self.visual_references is None or station is None:
@@ -438,6 +494,123 @@ class ChassisFineTuner:
             meta['reference_station'] = reference_station
         return (dx_mm, dy_mm, 0.0), meta
 
+    def _compute_stack_material_delta(self, act):
+        """第二轮暂存区 (107)：按前两组任务码锁定 2→1→3 号环上的物料，用圆顶椭圆中心或残弧提示对齐。"""
+        station = STACK_VISUAL_STATIONS.get(act['work_id'], 'storage')
+        reference, reference_station = self.resolve_visual_reference(station)
+        candidates = act.get('stack_candidates') or []
+        if not candidates:
+            return None, dict(reason='missing_qr_task_code', station=station)
+        now = self.clock()
+        pos_id, color_id = candidates[act['stack_candidate_idx']]
+        if self.stack_reference_px and str(pos_id) in self.stack_reference_px:
+            reference_px = self.stack_reference_px[str(pos_id)]
+        elif reference is not None:
+            reference_px = reference['rings_px'][str(pos_id)]
+        elif pos_id == 2:
+            reference_px = self.reference_ring2_px
+        else:
+            return None, dict(reason='visual_reference_missing', station=station, position_id=pos_id)
+
+        if act['stack_color_selected'] != color_id:
+            self.select_material_color(color_id)
+            act['stack_color_selected'] = color_id
+            act['stack_candidate_since'] = now
+            act['observe_since'] = now
+            act['visual_samples'].clear()
+            act['last_vision_seq'] = None
+            return None, dict(reason='switching_material_color', position_id=pos_id, color_id=color_id)
+
+        state = self.fetch_vision()
+        if reference is not None:
+            preview = (state or {}).get('preview') or {}
+            size = [preview.get('source_width'), preview.get('source_height')]
+            if size != reference['resolution'] or (state or {}).get('camera_source') != reference['camera_source']:
+                return None, dict(reason='visual_reference_camera_mismatch', position_id=pos_id, color_id=color_id)
+
+        obs = (state or {}).get('material_observation') or {}
+        if obs.get('valid') is not True:
+            act['visual_samples'].clear()
+            return None, dict(reason='material_observation_' + str(obs.get('status', 'missing')),
+                              position_id=pos_id, color_id=color_id)
+        if (state or {}).get('material_search_color') != color_id:
+            act['visual_samples'].clear()
+            return None, dict(reason='waiting_material_color_switch', position_id=pos_id, color_id=color_id)
+        stamp = obs.get('acquired_monotonic_s')
+        src_seq = obs.get('source_sequence')
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or stamp < act['observe_since'] or not src_seq):
+            return None, dict(reason='material_frame_not_fresh', position_id=pos_id, color_id=color_id)
+
+        seq = (obs.get('session_id'), obs.get('capture_epoch'), src_seq)
+        materials = (state or {}).get('materials') or []
+        pixel = None
+        source = None
+        if (len(materials) == 1 and materials[0].get('color_id') == color_id
+                and materials[0].get('point_kind') == 'top_face_ellipse_center'):
+            cx, cy = materials[0].get('center_x'), materials[0].get('center_y')
+            if type(cx) in (int, float) and type(cy) in (int, float) and math.isfinite(cx) and math.isfinite(cy):
+                pixel = (float(cx), float(cy))
+                source = f'material_top_face_pos_{pos_id}_color_{color_id}'
+        elif self.allow_partial_rings:
+            hint = (state or {}).get('material_view_hint')
+            if (isinstance(hint, dict) and hint.get('color_id') == color_id
+                    and hint.get('source_sequence') == src_seq):
+                hp = hint.get('pixel')
+                if (isinstance(hp, (list, tuple)) and len(hp) == 2
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in hp)):
+                    pixel = (float(hp[0]), float(hp[1]))
+                    source = f'material_rim_hint_pos_{pos_id}_color_{color_id}'
+
+        samples = act['visual_samples']
+        if pixel is None:
+            samples.clear()
+            act['last_vision_seq'] = seq
+            since = act['stack_candidate_since'] if act['stack_candidate_since'] is not None else act['observe_since']
+            if (now - since >= self.stack_color_switch_timeout_s
+                    and act['stack_candidate_idx'] + 1 < len(candidates)):
+                act['stack_candidate_idx'] += 1
+                act['stack_color_selected'] = None
+                return None, dict(reason='fallback_next_stack_position',
+                                  tried_position=pos_id, tried_color=color_id)
+            return None, dict(
+                reason=(state or {}).get('material_localization_status') or 'material_not_found',
+                position_id=pos_id, color_id=color_id,
+            )
+
+        if seq == act['last_vision_seq']:
+            return None, dict(reason='waiting_new_frame', collected=len(samples))
+        if samples and (source != samples[-1][2] or seq[:2] != act['last_vision_seq'][:2]):
+            samples.clear()
+        act['last_vision_seq'] = seq
+        samples.append((float(stamp), pixel, source))
+        if len(samples) > self.visual_confirm_frames:
+            samples.pop(0)
+        if len(samples) < self.visual_confirm_frames:
+            return None, dict(reason='confirming_frames', collected=len(samples), required=self.visual_confirm_frames)
+        span_s = samples[-1][0] - samples[0][0]
+        pts = np.asarray([s[1] for s in samples], dtype=float)
+        jitter_px = float(np.ptp(pts, axis=0).max()) if len(pts) > 1 else 0.0
+        if self.visual_confirm_frames > 1 and (span_s < self.visual_confirm_span_s or jitter_px > self.visual_max_jitter_px):
+            return None, dict(reason='confirming_stability', span_s=round(span_s, 3), jitter_px=round(jitter_px, 2))
+        med_px = np.median(pts, axis=0)
+        dw = self.origin_model.predict_world(med_px) - self.origin_model.predict_world(reference_px)
+        raw_x, raw_y = (float(dw[1]), float(dw[0])) if self.vision_swap_xy else (float(dw[0]), float(dw[1]))
+        dx_mm = self.vision_sign_x * raw_x
+        dy_mm = self.vision_sign_y * raw_y
+        meta = dict(
+            ring_source=source,
+            station=station,
+            position_id=pos_id,
+            color_id=color_id,
+            pixel=med_px.round(2).tolist(),
+            confirm_frames=len(samples),
+            jitter_px=round(jitter_px, 2),
+        )
+        if reference_station is not None:
+            meta['reference_station'] = reference_station
+        return (dx_mm, dy_mm, 0.0), meta
+
     def _compute_home_lidar_delta(self):
         template = self.home_templates.get(self.start_zone)
         if template is None:
@@ -460,6 +633,17 @@ class ChassisFineTuner:
         if act is None:
             return dict(status='skipped', reason='not_started')
         now = self.clock()
+        is_visual = act['mode'] in ('visual_ring2', 'visual_stack_material')
+
+        if act['mode'] == 'visual_stack_material' and not act['stack_candidates']:
+            result = dict(
+                mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
+                status='skipped_no_task_code', attempts=act['attempts'], history=act['history'],
+                meta=dict(reason='missing_qr_task_code'),
+            )
+            self._active = None
+            self.emit(event='CHASSIS_FINETUNE_DONE', **result)
+            return result
 
         if act['waiting_motion']:
             if status['phase'] == FINE_TUNE_PHASE:
@@ -473,6 +657,9 @@ class ChassisFineTuner:
                     act['observe_since'] = None
                     act['visual_samples'].clear()
                     act['last_vision_seq'] = None
+                    if act['mode'] == 'visual_stack_material':
+                        act['stack_candidate_idx'] = 0
+                        act['stack_candidate_since'] = None
                     act['settle_until'] = now + self.settle_after_move_s
                     return None
                 elif now - act['sent_at'] >= self.legacy_grace_s:
@@ -493,7 +680,7 @@ class ChassisFineTuner:
         if now < act['settle_until']:
             return None
 
-        if act['mode'] != 'visual_ring2' and act['attempts'] >= self.max_attempts:
+        if not is_visual and act['attempts'] >= self.max_attempts:
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
                 status='max_attempts_reached', attempts=act['attempts'], history=act['history'],
@@ -503,7 +690,7 @@ class ChassisFineTuner:
             return result
 
         # 仅只读检查云台状态（绝不下发任何云台动作指令）：若电控正在 PREPARING 则稍候
-        if act['mode'] == 'visual_ring2' and hasattr(self.client, 'arm_status'):
+        if is_visual and hasattr(self.client, 'arm_status'):
             arm = self.client.arm_status()
             if self.visual_references is not None:
                 offsets = (arm.get('z_cdeg'), arm.get('yaw_cdeg'), arm.get('reach_cdeg'))
@@ -535,6 +722,9 @@ class ChassisFineTuner:
             if act['mode'] == 'visual_ring2':
                 delta, meta = self._compute_visual_delta(act)
                 tol_mm, tol_yaw = self.visual_tolerance_mm, 999.0
+            elif act['mode'] == 'visual_stack_material':
+                delta, meta = self._compute_stack_material_delta(act)
+                tol_mm, tol_yaw = self.visual_tolerance_mm, 999.0
             else:
                 delta, meta = self._compute_home_lidar_delta()
                 tol_mm, tol_yaw = self.home_tolerance_mm, self.home_yaw_tolerance_deg
@@ -558,8 +748,8 @@ class ChassisFineTuner:
         norm_mm = math.hypot(dx_mm, dy_mm)
         if norm_mm <= tol_mm and abs(dyaw_deg) <= tol_yaw:
             source = str(meta.get('ring_source', ''))
-            confirmed_source = source.startswith('position_')
-            reset = act['mode'] != 'visual_ring2' or (self.visual_reset_odometry and confirmed_source)
+            confirmed_source = source.startswith('position_') or source.startswith('material_top_face_')
+            reset = not is_visual or (self.visual_reset_odometry and confirmed_source)
             if reset:
                 self.client.vision(
                     act['route_id'], act['point_index'], act['work_id'],
@@ -578,7 +768,7 @@ class ChassisFineTuner:
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
 
-        if act['mode'] == 'visual_ring2' and act['history']:
+        if is_visual and act['history']:
             prev = act['history'][-1]
             if prev.get('action') == 'sent_vision_finetune':
                 stalled = []
@@ -599,7 +789,7 @@ class ChassisFineTuner:
                         self.emit(event='CHASSIS_FINETUNE_DONE', **result)
                         return result
 
-        if act['mode'] == 'visual_ring2' and act['attempts'] >= self.max_attempts:
+        if is_visual and act['attempts'] >= self.max_attempts:
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
                 status='max_attempts_reached', attempts=act['attempts'], history=act['history'],
@@ -609,8 +799,8 @@ class ChassisFineTuner:
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
 
-        if (act['mode'] != 'visual_ring2' and (abs(dx_mm) > self.max_step_mm or abs(dy_mm) > self.max_step_mm
-                                               or abs(dyaw_deg) > self.max_yaw_deg)):
+        if (not is_visual and (abs(dx_mm) > self.max_step_mm or abs(dy_mm) > self.max_step_mm
+                               or abs(dyaw_deg) > self.max_yaw_deg)):
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
                 status='skipped_out_of_safety_limit', attempts=act['attempts'],

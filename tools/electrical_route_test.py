@@ -330,7 +330,7 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                         source = ('search' if wait_since is None else 'return_station')
                         qr_result = checked_qr(observation, qr_search['return_index'], source)
             if status['state'] == 4:
-                if completed != gates or not at_target(status, route['points'][-1]):
+                if completed != gates or (fine_tuner is None and not at_target(status, route['points'][-1])):
                     raise RuntimeError('premature DONE or wrong final estimated pose')
                 return dict(result='done', test_stations_completed=completed,
                             status=status, log=log, qr_task_code=qr_result,
@@ -339,7 +339,7 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                             station_work_results=arm_work.results if arm_work is not None else [],
                             physical_stop_independently_measured=False)
             if status['state'] == 3 and (route['route_id'], status['point_index']) in released:
-                if status['phase'] != 4 or work_pose_error(status, route, status['point_index']):
+                if status['phase'] != 4 or (fine_tuner is None and work_pose_error(status, route, status['point_index'])):
                     raise RuntimeError('invalid repeated WAIT_WORK')
                 sleep(poll_s)
                 continue
@@ -359,11 +359,9 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                 allowed_phases = (4, 7) if fine_tuner is not None else (4,)
                 if segment['segment'] != completed + 1 or status['phase'] not in allowed_phases:
                     raise RuntimeError('unexpected station gate')
-                if status['phase'] == 4:
-                    pos_tol = (max(8.0, float(fine_tuner.arrival_tolerance_mm))
-                               if fine_tuner is not None else 8)
+                if status['phase'] == 4 and fine_tuner is None:
                     pose_error = work_pose_error(status, route, status['point_index'],
-                                                 position_tolerance_mm=pos_tol)
+                                                 position_tolerance_mm=8)
                     if pose_error:
                         raise RuntimeError(pose_error)
                 if status['point_index'] in search_gates:
@@ -405,7 +403,7 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                     wait_since = clock()
                     wait_key = current_key
                     if fine_tuner is not None and fine_tuner.handles(segment['work_id']):
-                        fine_tuner.start(status)
+                        fine_tuner.start(status, qr_result=qr_result)
                         finetune_pending = True
                         log.append(dict(action='chassis_finetune_start', segment=completed + 1,
                                         work_id=segment['work_id'], point_index=status['point_index']))

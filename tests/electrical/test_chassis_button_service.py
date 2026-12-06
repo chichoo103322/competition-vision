@@ -153,3 +153,28 @@ def test_controller_off_at_start_keeps_waiting_and_can_be_cancelled():
     with pytest.raises(InterruptedError):
         wait_ready_key(Offline(), lambda: True, lambda *a, **k: None, lambda **k: None,
                        cancelled=lambda: bool(cancel), sleep=lambda _: cancel.append(True))
+
+
+def test_first_key_clearing_stopped_fault_is_accepted_without_second_press():
+    class StoppedThenCleared(Client):
+        def __init__(self):
+            # 第 1 下按键 (tick=10050) 清掉 STOPPED(fault=5) 后，Pi 在 tick=10200 才看到 fault=0；
+            # 该按键应直接被接受，而更早的旧键 (tick=9900) 仍会被拒绝。
+            super().__init__([9900, 10050], ticks=[10000, 10200, 10250, 10300], state=0)
+            self.statuses = iter([
+                dict(tick=10000, state=5, fault=5, chassis_fault=0),
+                dict(tick=10200, state=0, fault=0, chassis_fault=0),
+                dict(tick=10250, state=0, fault=0, chassis_fault=0),
+                dict(tick=10300, state=0, fault=0, chassis_fault=0),
+            ])
+
+        def status(self):
+            return next(self.statuses)
+
+    events = []
+    _, selected = wait_ready_key(
+        StoppedThenCleared(), lambda: True, lambda *a, **k: None,
+        lambda **e: events.append(e), sleep=lambda _: None,
+    )
+    assert selected['tick'] == 10050
+    assert [e['event'] for e in events] == ['IGNORED_OLD_KEY']
