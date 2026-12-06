@@ -15,10 +15,11 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from pi_vision.electrical_link import ElectricalClient
-from pi_vision.chassis_geometry import validate_footprint, validate_route_footprint
+from pi_vision.chassis_geometry import (validate_fixed_heading_obstacles, validate_footprint,
+                                       validate_route_footprint)
 from pi_vision.electrical_coordinates import (direction_review, require_electrical_frame,
     electrical_to_nominal_pose, FIELD_SIZE_MM)
-from pi_vision.electrical_routes import (compile_chassis_test, segment_for_status,
+from pi_vision.electrical_routes import (OUTER_LANE_MAX_SHIFT_MM, compile_chassis_test, segment_for_status,
                                          configure_work_heading_mode, expected_work_yaw, wrap_deg, work_pose_error)
 from pi_vision.electrical_protocol import frame, UPLOAD, upload_payload, scaled, integer
 from tools.lidar_navigation import occupied_cell_edges, static_blocked_edges, grid_id
@@ -110,8 +111,51 @@ def acquire_plan(state_url, *, timeout_s, poll_s, start_zone, request=http_json,
     raise TimeoutError('startup scan did not produce sufficient new evidence')
 
 
+def _axis_leg_is_clear(a, b, nav, field_map, *, check_boundary):
+    if a == b:
+        return True
+    if a[0] != b[0] and a[1] != b[1]:
+        raise ValueError('non-axis-aligned motion')
+    nodes = [dict(id=0, xy=a), dict(id=1, xy=b)]
+    leg = [dict(id=0, a=0, b=1)]
+    return not (static_blocked_edges(field_map, nodes, leg, nav['settings']['clearance_m'],
+                                     check_boundary=check_boundary)
+                or occupied_cell_edges(nodes, leg, nav['occupied_cells']))
+
+
+def _planned_leg_is_clear(a, b, nav, field_map, *, allow_diagonal, check_boundary):
+    if a[0] == b[0] or a[1] == b[1]:
+        return _axis_leg_is_clear(a, b, nav, field_map, check_boundary=check_boundary)
+    if not allow_diagonal or min(abs(b[0]-a[0]), abs(b[1]-a[1])) > OUTER_LANE_MAX_SHIFT_MM / 1000 + 1e-9:
+        raise ValueError('non-axis-aligned motion outside outer-lane adjustment')
+    # The continuous move lies within this box. Also allow for the STM32
+    # falling back to either axis order if continuous tracking cannot start.
+    elbows = ([a[0], b[1]], [b[0], a[1]])
+    return all(_axis_leg_is_clear(start, end, nav, field_map, check_boundary=check_boundary)
+               for elbow in elbows for start, end in ((a, elbow), (elbow, b)))
+
+
+def compile_planned_chassis_test(state, field_map, *, route_id, profile):
+    nav = state['navigation']
+    if not profile.get('outer_lane_clearance_enabled', False):
+        return compile_chassis_test(state['mission_plan'], nav['nodes'], route_id=route_id, **profile)
+    occupied_rects_mm = [[1000 * value for value in cell['rect']]
+                         for cell in nav['grid_rects'] if cell['id'] in nav['occupied_cells']]
+
+    def nominal_xy(point):
+        return [(FIELD_SIZE_MM - point[axis]) / 1000 for axis in ('x_mm', 'y_mm')]
+
+    def axis_leg_is_clear(start, end):
+        return _planned_leg_is_clear(nominal_xy(start), nominal_xy(end), nav, field_map,
+                                     allow_diagonal=True, check_boundary=False)
+
+    return compile_chassis_test(state['mission_plan'], nav['nodes'], route_id=route_id,
+                                field_map=field_map, occupied_rects_mm=occupied_rects_mm,
+                                axis_leg_is_clear=axis_leg_is_clear, **profile)
+
+
 def validate_geometry(state, route, field_map):
-    """Check graph provenance and all expanded axis legs, including start/home connectors."""
+    """Check graph provenance, travel sweeps and the fallback of shifted legs."""
     nav, plan = state['navigation'], state['mission_plan']
     configure_work_heading_mode(route, route.get('work_heading_mode_enabled', False))
     require_electrical_frame(route.get('coordinate_frame'))
@@ -120,7 +164,9 @@ def validate_geometry(state, route, field_map):
     if plan['settings'] != nav['settings']:
         raise ValueError('plan/configuration mismatch')
     footprint = route.get('footprint')
-    radius = nav['settings']['clearance_m']
+    shifted_lanes = route.get('outer_lane_clearance_enabled', False)
+    if shifted_lanes and footprint is None:
+        raise ValueError('shifted outer lanes require a measured chassis footprint')
     if footprint is not None:
         rectangles = [r['rect_mm'] for r in field_map.get('floor_exclusions', []) + field_map.get('work_zones', [])]
         grid_obstacles = {g['id']: [v*1000 for v in g['rect']] for g in nav['grid_rects']
@@ -151,6 +197,14 @@ def validate_geometry(state, route, field_map):
             turn_rectangles += [rect for cell, rect in grid_obstacles.items() if cell not in ignored_turn_cells]
         validate_route_footprint(nominal_route, footprint, field_map['boundary_mm'], rectangles,
                                  turn_rectangles=turn_rectangles)
+        if shifted_lanes:
+            previous = nominal_initial
+            padded = dict(footprint, margin_mm=footprint['margin_mm'] + 3)
+            for point in nominal_points:
+                if previous['x_mm'] != point['x_mm'] and previous['y_mm'] != point['y_mm']:
+                    sweep = dict(initial_pose=dict(previous, yaw_deg=point['yaw_deg']), points=[point])
+                    validate_fixed_heading_obstacles(sweep, padded, rectangles, allow_diagonal=True)
+                previous = point
         if route.get('qr_search') and (ignore_all_turn_obstacles or ignored_turn_cells):
             # Keep the new sweep fully checked even when an older test profile
             # carries a turn-obstacle override for its existing stations.
@@ -175,14 +229,8 @@ def validate_geometry(state, route, field_map):
         a = [previous['x_mm'] / 1000, previous['y_mm'] / 1000]
         b = [point['x_mm'] / 1000, point['y_mm'] / 1000]
         previous = point
-        if a == b:
-            continue
-        if a[0] != b[0] and a[1] != b[1]:
-            raise ValueError('non-axis-aligned motion')
-        nodes = [dict(id=0, xy=a), dict(id=1, xy=b)]
-        leg = [dict(id=0, a=0, b=1)]
-        if (static_blocked_edges(field_map, nodes, leg, radius, check_boundary=footprint is None) or
-                occupied_cell_edges(nodes, leg, nav['occupied_cells'])):
+        if not _planned_leg_is_clear(a, b, nav, field_map, allow_diagonal=shifted_lanes,
+                                     check_boundary=footprint is None):
             raise ValueError('expanded route/start connector intersects an occupied or excluded area')
 
 
@@ -583,8 +631,8 @@ def main():
                     state = acquire_plan(args.state_url, timeout_s=args.scan_timeout, poll_s=args.poll,
                                          start_zone=selected['area'], check_current=check_current)
                     field_map = http_json(endpoints(args.state_url)[2])
-                    route = compile_chassis_test(state['mission_plan'], state['navigation']['nodes'],
-                                                 route_id=args.route_id, **profiles[str(selected['area'])])
+                    route = compile_planned_chassis_test(state, field_map, route_id=args.route_id,
+                                                         profile=profiles[str(selected['area'])])
                     validate_geometry(state, route, field_map)
                     return route
                 area_signal, route = client.plan_after_key(planner, timeout=args.key_timeout,
@@ -601,11 +649,11 @@ def main():
                     field_map = http_json(endpoints(args.state_url)[2])
                 if state['mission_plan']['settings']['start_zone'] != args.start_zone:
                     raise ValueError('snapshot does not match explicit start zone')
-                route = compile_chassis_test(state['mission_plan'], state['navigation']['nodes'],
-                                             route_id=args.route_id, **profiles)
+                route = compile_planned_chassis_test(state, field_map, route_id=args.route_id, profile=profiles)
                 validate_geometry(state, route, field_map)
-            review = direction_review(upload_payload(route), work_heading_mode_enabled=route[
-                'work_heading_mode_enabled'])
+            review = direction_review(upload_payload(route),
+                                      work_heading_mode_enabled=route['work_heading_mode_enabled'],
+                                      continuous_path=route.get('outer_lane_clearance_enabled', False))
             from pi_vision.electrical_coordinates import direction_review_html
             args.output.with_suffix('.html').write_text(direction_review_html(review), encoding='utf-8')
             result.update(route=route, startup_snapshot=state, direction_review=review)

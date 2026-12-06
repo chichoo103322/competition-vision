@@ -19,9 +19,9 @@ import time
 from pi_vision import electrical_protocol as protocol
 from pi_vision.electrical_link import ElectricalClient
 from pi_vision.electrical_coordinates import direction_review, direction_review_html
-from pi_vision.electrical_routes import add_qr_search, compile_chassis_test, configure_work_heading_mode
+from pi_vision.electrical_routes import add_qr_search, configure_work_heading_mode
 from tools.electrical_route_test import (acquire_plan, checked_port, endpoints, http_json,
-    run_closed_loop, validate_geometry, validate_profile, verify_before_start)
+    compile_planned_chassis_test, run_closed_loop, validate_geometry, validate_profile, verify_before_start)
 
 
 def atomic_json(path, value):
@@ -298,8 +298,7 @@ def _run_attempt(client, config, selected, emit, cancelled, backend=None, qr_wor
     field_map = http_json(endpoints(config['state_url'])[2])
     if backend is None:
         profile = config['profiles'][str(selected['area'])]
-        route = compile_chassis_test(state['mission_plan'], state['navigation']['nodes'],
-                                    route_id=route_id, **profile)
+        route = compile_planned_chassis_test(state, field_map, route_id=route_id, profile=profile)
         search_rpm = config.get('qr_station', {}).get('search_rpm')
         if search_rpm is not None:
             if qr_work is None:
@@ -316,8 +315,9 @@ def _run_attempt(client, config, selected, emit, cancelled, backend=None, qr_wor
         configure_work_heading_mode(
             route, config['profiles'][str(selected['area'])]['work_heading_mode_enabled'])
     validate_geometry(state, route, field_map)
-    review = direction_review(protocol.upload_payload(route), work_heading_mode_enabled=route[
-        'work_heading_mode_enabled'])
+    review = direction_review(protocol.upload_payload(route),
+                              work_heading_mode_enabled=route['work_heading_mode_enabled'],
+                              continuous_path=route.get('outer_lane_clearance_enabled', False))
     prepared = dict(route=route, state=state, selection=selected, direction_review=review)
     atomic_json(root/'prepared_live.json', prepared)
     (root/'direction_review.html').write_text(direction_review_html(review), encoding='utf-8')

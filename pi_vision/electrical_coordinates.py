@@ -42,7 +42,7 @@ def electrical_to_nominal_pose(pose):
     return _rotate_pose(pose)
 
 
-def direction_review(payload, *, work_heading_mode_enabled=False):
+def direction_review(payload, *, work_heading_mode_enabled=False, continuous_path=False):
     """Decode V1 bytes and apply the separately configured STM32 heading mode."""
     if len(payload) < 20:
         raise ValueError('incomplete route header')
@@ -77,7 +77,10 @@ def direction_review(payload, *, work_heading_mode_enabled=False):
         movements.sort(key=lambda item: -item['distance_mm'])  # forward first on ties
         actions = ([] if not rotation else [dict(action='逆时针转向' if rotation > 0 else '顺时针转向',
                                                  angle_deg=abs(rotation))])
-        actions += [item for item in movements if item['distance_mm'] > 0]
+        if continuous_path and forward and left:
+            actions.append(dict(action='连续平移', forward_mm=forward, left_mm=left))
+        else:
+            actions += [item for item in movements if item['distance_mm'] > 0]
         arrival_rotation = (wrap_deg(expected_work_heading-travel_heading)
                             if mode_active and work else 0)
         if arrival_rotation:

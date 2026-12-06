@@ -433,8 +433,9 @@ class ElectricalClient:
         if route.get('valid_for_motion') is not True and not permitted_test:
             raise ValueError('preview/uncommissioned route cannot be uploaded')
         payload = p.upload_payload(route)
-        self.last_upload_review = direction_review(payload, work_heading_mode_enabled=route.get(
-            'work_heading_mode_enabled', False))
+        self.last_upload_review = direction_review(payload,
+            work_heading_mode_enabled=route.get('work_heading_mode_enabled', False),
+            continuous_path=route.get('outer_lane_clearance_enabled', False))
         if start_request_id is not None:
             if (self.selected_area is None or self.selected_area['request_id'] != start_request_id or
                     route.get('start_zone') != self.selected_area['area']):

@@ -7,7 +7,8 @@ from pi_vision.electrical_protocol import upload_payload
 from pi_vision.electrical_routes import (compile_chassis_test, configure_work_heading_mode,
                                          first_segment_only, work_pose_error)
 from tools.chassis_route_sim import synthetic_plan
-from tools.electrical_route_test import acquire_plan, run_closed_loop, validate_geometry, verify_before_start
+from tools.electrical_route_test import (acquire_plan, compile_planned_chassis_test, run_closed_loop,
+                                        validate_geometry, verify_before_start)
 
 
 class Clock:
@@ -41,6 +42,44 @@ def test_full_geometry_and_speed_gates(zone):
     assert len(route['points']) < len(legacy['points'])
     assert [(p['x_mm'], p['y_mm'], p['work_id']) for p in route['points'] if p['work_id']] == [
         (p['x_mm'], p['y_mm'], p['work_id']) for p in legacy['points'] if p['work_id']]
+
+
+@pytest.mark.parametrize('zone', [1, 2])
+@pytest.mark.parametrize('occupied', [False, True])
+def test_outer_lane_offsets_keep_docks_and_clear_near_wall_work_zones(zone, occupied):
+    state, profile, field = synthetic_plan(zone, occupied24=occupied)
+    profile.update(initial_pose=dict(x_mm=150, y_mm=150 if zone == 1 else 2250, yaw_deg=90),
+                   heading_deg=90, move_rpm=150, approach_rpm=30, test_ignore_turn_obstacles=True,
+                   footprint=dict(front_mm=143, rear_mm=143, left_mm=128.5, right_mm=167.78, margin_mm=2))
+    if occupied:
+        assert state['navigation']['occupied_cells']
+    baseline = compile_planned_chassis_test(state, field, route_id=7, profile=profile)
+    updated = compile_planned_chassis_test(
+        state, field, route_id=7, profile=dict(profile, outer_lane_clearance_enabled=True))
+    validate_geometry(state, updated, field)
+    assert updated['initial_pose'] == baseline['initial_pose']
+    work_keys = ('work_id', 'x_mm', 'y_mm', 'expected_work_yaw_deg')
+    for segment, original in zip(updated['segments'], baseline['segments'], strict=True):
+        stop = updated['points'][segment['last_point_index']]
+        expected = baseline['points'][original['last_point_index']]
+        assert {key: stop[key] for key in work_keys} == {key: expected[key] for key in work_keys}
+    transit = {(p['x_mm'], p['y_mm']) for p in updated['points'] if not p['work_id']}
+    original_transit = {(p['x_mm'], p['y_mm']) for p in baseline['points'] if not p['work_id']}
+    corner_shifts = {(350, 350): (300, 300), (2050, 350): (2120, 300),
+                     (2050, 2050): (2120, 2120)}
+    assert {corner_shifts[point] for point in original_transit & corner_shifts.keys()} <= transit
+    assert (2120, 2120) in transit
+    assert not (transit & corner_shifts.keys())
+    targets = [(p['x_mm'], p['y_mm']) for p in updated['points']]
+    assert any(x1 != x2 and y1 != y2 for (x1, y1), (x2, y2) in zip(targets, targets[1:]))
+    if zone == 1 and not occupied:
+        idx = targets.index((2120, 300))
+        assert targets[idx + 1] == (1200, 350)
+    assert len(updated['points']) <= 64
+    from pi_vision.electrical_coordinates import direction_review
+    review = direction_review(upload_payload(updated), continuous_path=True,
+                              work_heading_mode_enabled=True)
+    assert any(action['action'] == '连续平移' for leg in review['legs'] for action in leg['actions'])
 
 
 def test_legacy_split_approach_is_explicit_opt_in():

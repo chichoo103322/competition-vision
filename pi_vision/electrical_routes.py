@@ -7,13 +7,15 @@ from copy import deepcopy
 import math
 
 from .electrical_protocol import integer, scaled, upload_payload
-from .electrical_coordinates import (ELECTRICAL_FRAME, NOMINAL_FRAME,
+from .electrical_coordinates import (ELECTRICAL_FRAME, FIELD_SIZE_MM, NOMINAL_FRAME,
                                      require_electrical_frame, nominal_xy_to_electrical_mm)
 
 STATIONS = ('home', 'qr', 'material', 'processing', 'storage',
             'material', 'processing', 'storage', 'home')
 WORK_HEADING_OFFSETS_DEG = {101: 90, 102: -90, 103: 90, 104: 0,
                             105: -90, 106: 90, 107: 0, 108: 0}
+OUTER_LANE_CENTERS_MM = {350: 300, 2050: 2120}
+OUTER_LANE_MAX_SHIFT_MM = max(abs(old - new) for old, new in OUTER_LANE_CENTERS_MM.items())
 
 
 def wrap_deg(angle):
@@ -280,7 +282,9 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
                          move_rpm, turn_rpm, approach_rpm, approach_distance_mm, coordinate_frame,
                          footprint=None, stage_limit=8, stop_strategy='controller_deceleration',
                          work_heading_mode_enabled=True, test_turn_sweep_ignored_cells=(),
-                         test_ignore_turn_obstacles=False, material_station_advance_mm=0):
+                         test_ignore_turn_obstacles=False, material_station_advance_mm=0,
+                         outer_lane_clearance_enabled=False, field_map=None, occupied_rects_mm=(),
+                         axis_leg_is_clear=None):
     """Axis-path test; firmware decelerates and turns into each work stop.
 
     Grid edges must be axis-aligned. With work-heading mode the STM32 holds
@@ -291,6 +295,10 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
     """
     if stop_strategy not in ('controller_deceleration', 'split_approach'):
         raise ValueError('unknown stop strategy')
+    if type(outer_lane_clearance_enabled) is not bool:
+        raise ValueError('outer_lane_clearance_enabled must be boolean')
+    if outer_lane_clearance_enabled and (footprint is None or field_map is None):
+        raise ValueError('outer lane offsets require a field map and measured chassis footprint')
     integer(approach_rpm, 1, 180, 'approach_rpm')
     integer(approach_distance_mm, 1, 300, 'approach_distance_mm')
     integer(material_station_advance_mm, 0, 100, 'material_station_advance_mm')
@@ -376,8 +384,120 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
         from .chassis_geometry import validate_footprint
         validate_footprint(footprint)
         route['footprint'] = deepcopy(footprint)
+    if outer_lane_clearance_enabled:
+        _offset_outer_lanes(route, field_map, occupied_rects_mm, axis_leg_is_clear)
+        configure_work_heading_mode(route, work_heading_mode_enabled)
     upload_payload(route)
     return route
+
+
+def _offset_outer_lanes(route, field_map, occupied_rects_mm, axis_leg_is_clear):
+    """Target shifted waypoints directly, adding bends only where clearance requires."""
+    from .chassis_geometry import validate_fixed_heading_boundary, validate_fixed_heading_obstacles
+
+    boundary = [0, 0, FIELD_SIZE_MM, FIELD_SIZE_MM]
+    if field_map['boundary_mm'] != boundary:
+        raise ValueError('outer lane offsets require the 2400 mm field')
+    nominal_rects = [entry['rect_mm'] for group in ('floor_exclusions', 'work_zones')
+                     for entry in field_map.get(group, ())]
+    nominal_rects.extend(occupied_rects_mm)
+    rectangles = [(FIELD_SIZE_MM-x-w, FIELD_SIZE_MM-y-h, w, h)
+                  for x, y, w, h in nominal_rects]
+    # Match the extra inflation used by validate_route_footprint for translation.
+    footprint = dict(route['footprint'], margin_mm=route['footprint']['margin_mm'] + 3)
+    points, segments = [], []
+    previous = route['initial_pose']
+    actual = previous
+    approach_rpm = route['approach_rpm']
+
+    def xy(point):
+        return point['x_mm'], point['y_mm']
+
+    def check_path(start, leg):
+        heading = leg[-1]['travel_yaw_deg']
+        sweep = dict(initial_pose=dict(start, yaw_deg=heading),
+                     points=[dict(point, yaw_deg=heading) for point in leg])
+        for a, b in zip([start, *leg], leg):
+            if min(abs(b[axis] - a[axis]) for axis in ('x_mm', 'y_mm')) > OUTER_LANE_MAX_SHIFT_MM:
+                raise ValueError('outer-lane connection would cut across a corner')
+            if axis_leg_is_clear and not axis_leg_is_clear(a, b):
+                raise ValueError('shifted leg intersects a planner exclusion')
+        validate_fixed_heading_boundary(sweep, footprint, boundary)
+        validate_fixed_heading_obstacles(sweep, footprint, rectangles, allow_diagonal=True)
+        return leg
+
+    def connect(start, end, axis, lane):
+        short_rpm = min(end['move_rpm'], approach_rpm)
+        entry = dict(end, x_mm=start['x_mm'], y_mm=start['y_mm'], work_id=0,
+                     flags=0, move_rpm=short_rpm)
+        exit = dict(end, work_id=0, flags=0)
+        entry[axis] = exit[axis] = lane
+        leg = [entry] if xy(entry) != xy(start) else []
+        if xy(exit) != xy(entry) and xy(exit) != xy(end):
+            leg.append(exit)
+        leg.append(dict(end, move_rpm=short_rpm) if end[axis] != lane else end)
+        return check_path(start, leg)
+
+    def find_connection(start, end, axis, lanes):
+        try:
+            return check_path(start, [end])
+        except ValueError:
+            pass
+
+        # If a wall-side work zone narrows the corridor, aim back towards
+        # the desired waypoint once past it. Keep the old orthogonal path
+        # available if neither shallow transition has enough room.
+        along = 'y_mm' if axis == 'x_mm' else 'x_mm'
+        distance = end[along] - start[along]
+        for lane in lanes:
+            if abs(distance) > 3 * OUTER_LANE_MAX_SHIFT_MM:
+                for fractions in ((1 / 3,), (2 / 3,), (1 / 6, 5 / 6)):
+                    bends = [dict(end, work_id=0, flags=0,
+                                  **{axis: lane, along: round(start[along] + fraction * distance)})
+                             for fraction in fractions]
+                    try:
+                        return check_path(start, [*bends, end])
+                    except ValueError:
+                        continue
+            try:
+                return connect(start, end, axis, lane)
+            except ValueError as error:
+                failure = error
+        raise ValueError(f'no clear outer-lane connection to {xy(end)}') from failure
+
+    for segment in route['segments']:
+        first = len(points)
+        for point in route['points'][segment['first_point_index']:segment['last_point_index'] + 1]:
+            if xy(point) == xy(previous) and not point['work_id'] and not point.get('flags'):
+                continue
+
+            target = dict(point)
+            if not point['work_id']:
+                for axis in ('x_mm', 'y_mm'):
+                    target[axis] = OUTER_LANE_CENTERS_MM.get(point[axis], point[axis])
+
+            # A leg between two work gates can also follow an outer lane.
+            # Only its endpoints use the original fixed work coordinates.
+            axis = 'x_mm' if previous['x_mm'] == point['x_mm'] else 'y_mm'
+            nominal = point[axis]
+            preferred = OUTER_LANE_CENTERS_MM.get(nominal, nominal)
+            step = 10 if preferred < nominal else -10
+            lanes = [*range(preferred, nominal, step), nominal]
+            targets = (target, point) if xy(target) != xy(point) else (point,)
+            for candidate in targets:
+                try:
+                    leg = find_connection(actual, candidate, axis, lanes)
+                except ValueError as error:
+                    failure = error
+                else:
+                    break
+            else:
+                raise ValueError(f'no clear outer-lane connection to {xy(point)}') from failure
+            points.extend(leg)
+            previous, actual = point, candidate
+        segments.append(dict(segment, first_point_index=first, last_point_index=len(points) - 1))
+
+    route.update(points=points, segments=segments, outer_lane_clearance_enabled=True)
 
 
 def compact_straight_points(route):

@@ -50,8 +50,8 @@ def validate_fixed_heading_boundary(route, footprint, boundary):
             raise ValueError(f'chassis footprint outside field at pose {index}: gaps_mm={gaps}')
 
 
-def validate_fixed_heading_obstacles(route, footprint, rectangles):
-    """Check the complete swept box for cardinal, fixed-heading translations."""
+def validate_fixed_heading_obstacles(route, footprint, rectangles, *, allow_diagonal=False):
+    """Check the swept box, also covering either axis order of a diagonal fallback."""
     validate_footprint(footprint)
     previous = route['initial_pose']
     for pose in route['points']:
@@ -59,7 +59,7 @@ def validate_fixed_heading_obstacles(route, footprint, rectangles):
             raise ValueError('obstacle sweep requires fixed chassis heading')
         if abs(pose['yaw_deg'] % 90) > 1e-9:
             raise ValueError('obstacle sweep requires cardinal chassis heading')
-        if pose['x_mm'] != previous['x_mm'] and pose['y_mm'] != previous['y_mm']:
+        if not allow_diagonal and pose['x_mm'] != previous['x_mm'] and pose['y_mm'] != previous['y_mm']:
             raise ValueError('obstacle sweep requires axis-aligned motion')
         # At cardinal headings and axis-aligned translations this swept box
         # is exact, including an asymmetric right-hand mounting plate.
