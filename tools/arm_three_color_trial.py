@@ -137,7 +137,7 @@ def tray_photo_target(arm, radial, tangent, reference_radius, tuning):
     desired_yaw = yaw + math.degrees(math.atan2(tangent, radius + radial))
     desired_reach = math.hypot(radius + radial, tangent) - reference_radius
     if tuning.follow_controller_limits:
-        return 0, round(desired_yaw * 300), round(desired_reach * 36000 / 113.1)
+        return 0, round(desired_yaw * 300), min(0, round(desired_reach * 36000 / 113.1))
     target_yaw = round(np.clip(desired_yaw, *tuning.tray_yaw_limits) * 300)
     target_reach = max(math.ceil(-tuning.max_retraction_mm * 36000 / 113.1),
                        min(0, round(desired_reach * 36000 / 113.1)))
@@ -436,9 +436,11 @@ def z_only_target_feedback(arm, before, target_z):
 class ArmTrial:
     """Shared command correlation and measured arrival checks for stand-alone arm trials."""
 
-    def __init__(self, client, output, tuning, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, client, output, tuning, *, clock=time.monotonic, sleep=time.sleep,
+                 require_standalone_mode=True):
         self.client, self.output, self.tuning = client, Path(output), tuning
         self.clock, self.sleep = clock, sleep
+        self.require_standalone_mode = bool(require_standalone_mode)
         self.command, self.context, self.started = 1, None, False
         self.color = None
         self.results = []
@@ -446,13 +448,16 @@ class ArmTrial:
 
     def record(self, event, **data):
         row = dict(event=event, unix_s=time.time(), **data)
+        self.output.mkdir(parents=True, exist_ok=True)
         with (self.output/'events.jsonl').open('a') as f:
             f.write(json.dumps(row)+'\n')
         print(json.dumps(row, ensure_ascii=False), flush=True)
 
     def checked_arm(self, expected_command=None):
         a = self.client.arm_status()
-        if (not a['origins_valid'] or not a['standalone_test_mode'] or a['fault']
+        if (not a['origins_valid']
+                or (self.require_standalone_mode and not a['standalone_test_mode'])
+                or a['fault']
                 or (self.context and tuple(a[k] for k in ('route_id','point_index','work_id')) != self.context)
                 or a['command_id'] != (self.command if expected_command is None else expected_command)):
             raise RuntimeError('arm origin/mode/fault/context/command invalid: '+str(a))
@@ -671,7 +676,8 @@ class ThreeColorTrial(ArmTrial):
                  mid_drop_check_mm=60., grasp_check_radius_px=640., grasp_close_wait_s=.55,
                  grasp_check_frames=3, grasp_check_min_hits=2, grasp_check_timeout_s=2.5,
                  direct_pick_after_align=False, patch_snapshot=None,
-                 align_pick=False, align_pick_drop_cdeg=None):
+                 align_pick=False, align_pick_drop_cdeg=None,
+                 require_standalone_mode=True, grasp_check_min_area_px=None):
         if (simulate_servos is True) == (real_tray is True):
             raise ValueError('choose exactly one of --simulate-servos and --real-tray')
         for k in ('camera_source', 'hsv_profile_sha256', 'resolution', 'origin_radius_mm'):
@@ -682,7 +688,8 @@ class ThreeColorTrial(ArmTrial):
             raise ValueError('finite 2x2 mapping required')
         defaults = (TrialTuning(tolerance_px=32., settle_s=0., follow_controller_limits=True)
                     if real_tray else TrialTuning())
-        super().__init__(client, output, tuning or defaults, clock=clock, sleep=sleep)
+        super().__init__(client, output, tuning or defaults, clock=clock, sleep=sleep,
+                         require_standalone_mode=require_standalone_mode)
         self.real_tray = real_tray is True
         if self.tuning.wide_tray_yaw and not self.real_tray:
             raise ValueError('wide yaw requires real tray mode')
@@ -705,6 +712,7 @@ class ThreeColorTrial(ArmTrial):
         self.max_empty_claw_retries = int(max_empty_claw_retries)
         self.mid_drop_check_mm = float(mid_drop_check_mm)
         self.grasp_check_radius_px = float(grasp_check_radius_px)
+        self.grasp_check_min_area_px = (None if grasp_check_min_area_px is None else int(grasp_check_min_area_px))
         self.patch_snapshot = patch_snapshot
         if empty_claw_check and not 1 <= self.grasp_check_radius_px <= max(reference['resolution']):
             raise ValueError('empty-claw check requires a valid radius')
@@ -804,7 +812,7 @@ class ThreeColorTrial(ArmTrial):
                                 preselect_color=preselect_color)
 
     def check_firmware_mode(self, arm):
-        if not arm['standalone_test_mode']:
+        if self.require_standalone_mode and not arm['standalone_test_mode']:
             raise RuntimeError('independent arm test firmware is required')
         if bool(arm.get('tray_enabled')) != self.real_tray:
             raise RuntimeError('firmware tray flag does not match --real-tray / --simulate-servos')
@@ -893,7 +901,8 @@ class ThreeColorTrial(ArmTrial):
         if self.patch_snapshot is not None:
             deadline = started + timeout_s
             x, y = (round(v) for v in self.reference['reference_pixel'])
-            min_area = max(16, min(250, round(.0025 * math.pi * radius**2)))
+            min_area = (self.grasp_check_min_area_px if self.grasp_check_min_area_px is not None
+                        else max(16, min(250, round(.0025 * math.pi * radius**2))))
             mode = 'grasp_patch'
             while self.clock() < deadline:
                 try:
@@ -1761,6 +1770,47 @@ class ThreeColorTrial(ArmTrial):
             tuning=asdict(self.tuning))
         (self.output/'result.json').write_text(json.dumps(result, indent=2))
         self.record('sequence_completed', **result)
+        return result
+
+    def run_station(self, status, order):
+        """整车路线模式：在 STM32 自动切入 WAIT_VISION 后，按任务码抓取 3 块物料入托盘并停靠 READY_LEAVE。"""
+        if not self.real_tray:
+            raise RuntimeError('full-vehicle material station requires real_tray=True')
+        order = parse_order(''.join(map(str, order)))
+        work_id = int(status['work_id'])
+        if work_id not in (102, 105):
+            raise ValueError(f'原料区抓取仅支持 work_id=102/105，当前 {work_id}')
+        self.context = (int(status['route_id']), int(status['point_index']), work_id)
+        self.command = 0
+        self.results = []
+        self.started = True
+        self.record('station_sequence_started', work_id=work_id, route_id=self.context[0],
+                    point_index=self.context[1], order=order, align_pick=self.align_pick,
+                    empty_claw_check=self.empty_claw_check, tuning=asdict(self.tuning))
+        ready_arm = self.wait_arm('WAIT_VISION', ('PREPARING',), timeout=20)
+        self.require_tray_count(ready_arm, 0)
+        for index, color in enumerate(order):
+            self.set_color(color)
+            next_color = order[index + 1] if index + 1 < len(order) else None
+            self.cycle(next_color=next_color)
+        self.command += 1
+        self.client.arm_finish(*self.context, self.command)
+        final_arm = self.wait_arm('READY_LEAVE', ('PARKING',), timeout=40)
+        self.require_tray_count(final_arm, 3)
+        result = dict(
+            mode='full_competition_work',
+            station='material',
+            route_id=self.context[0],
+            point_index=self.context[1],
+            work_id=work_id,
+            order=order,
+            colors=list(self.results),
+            arm_parked=True,
+            physical_grasp_completed=True,
+            physical_place_completed=False,
+            final_arm=final_arm,
+        )
+        self.record('station_sequence_completed', **result)
         return result
 
 

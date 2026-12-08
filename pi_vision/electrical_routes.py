@@ -284,7 +284,7 @@ def compile_chassis_test(plan, nodes, *, route_id, initial_pose, heading_deg,
                          work_heading_mode_enabled=True, test_turn_sweep_ignored_cells=(),
                          test_ignore_turn_obstacles=False, material_station_advance_mm=0,
                          outer_lane_clearance_enabled=False, field_map=None, occupied_rects_mm=(),
-                         axis_leg_is_clear=None):
+                         axis_leg_is_clear=None, coordinate_overrides=None):
     """Axis-path test; firmware decelerates and turns into each work stop.
 
     Grid edges must be axis-aligned. With work-heading mode the STM32 holds
@@ -418,12 +418,12 @@ def _offset_outer_lanes(route, field_map, occupied_rects_mm, axis_leg_is_clear):
         sweep = dict(initial_pose=dict(start, yaw_deg=heading),
                      points=[dict(point, yaw_deg=heading) for point in leg])
         for a, b in zip([start, *leg], leg):
-            if min(abs(b[axis] - a[axis]) for axis in ('x_mm', 'y_mm')) > OUTER_LANE_MAX_SHIFT_MM:
-                raise ValueError('outer-lane connection would cut across a corner')
+            if a['x_mm'] != b['x_mm'] and a['y_mm'] != b['y_mm']:
+                raise ValueError('outer-lane connection must stay strictly axis-aligned')
             if axis_leg_is_clear and not axis_leg_is_clear(a, b):
                 raise ValueError('shifted leg intersects a planner exclusion')
         validate_fixed_heading_boundary(sweep, footprint, boundary)
-        validate_fixed_heading_obstacles(sweep, footprint, rectangles, allow_diagonal=True)
+        validate_fixed_heading_obstacles(sweep, footprint, rectangles, allow_diagonal=False)
         return leg
 
     def connect(start, end, axis, lane):
@@ -439,34 +439,73 @@ def _offset_outer_lanes(route, field_map, occupied_rects_mm, axis_leg_is_clear):
         return check_path(start, leg)
 
     def find_connection(start, end, axis, lanes):
-        try:
-            return check_path(start, [end])
-        except ValueError:
-            pass
+        if start['x_mm'] == end['x_mm'] or start['y_mm'] == end['y_mm']:
+            try:
+                return check_path(start, [end])
+            except ValueError:
+                pass
 
-        # If a wall-side work zone narrows the corridor, aim back towards
-        # the desired waypoint once past it. Keep the old orthogonal path
-        # available if neither shallow transition has enough room.
-        along = 'y_mm' if axis == 'x_mm' else 'x_mm'
-        distance = end[along] - start[along]
+        # 严格保持纯正交走法：工位先短切到最大安全外环线，再沿纯直线行驶，绝不走斜线。
+        failure = ValueError(f'no clear orthogonal outer-lane connection to {xy(end)}')
         for lane in lanes:
-            if abs(distance) > 3 * OUTER_LANE_MAX_SHIFT_MM:
-                for fractions in ((1 / 3,), (2 / 3,), (1 / 6, 5 / 6)):
-                    bends = [dict(end, work_id=0, flags=0,
-                                  **{axis: lane, along: round(start[along] + fraction * distance)})
-                             for fraction in fractions]
-                    try:
-                        return check_path(start, [*bends, end])
-                    except ValueError:
-                        continue
             try:
                 return connect(start, end, axis, lane)
             except ValueError as error:
                 failure = error
         raise ValueError(f'no clear outer-lane connection to {xy(end)}') from failure
 
+    def simplify_segment(start, seg_points):
+        """消除正交外环拼接产生的折返尖角和多余绕圈，每次化简均经过碰撞校验。"""
+        pts = list(seg_points)
+        changed = True
+        while changed:
+            changed = False
+            i = 0
+            while i < len(pts):
+                prev = start if i == 0 else pts[i - 1]
+                # 1. 同轴共线（含折返）：prev -> pts[i] -> pts[i+1] 化简为 prev -> pts[i+1]
+                if i + 1 < len(pts) and not pts[i]['work_id']:
+                    a, b, c = prev, pts[i], pts[i + 1]
+                    if ((a['x_mm'] == b['x_mm'] == c['x_mm'] or a['y_mm'] == b['y_mm'] == c['y_mm'])
+                            and b['travel_yaw_deg'] == c['travel_yaw_deg']):
+                        try:
+                            check_path(a, [c])
+                        except ValueError:
+                            pass
+                        else:
+                            pts.pop(i)
+                            changed = True
+                            continue
+                # 2. 拐角方框绕圈：prev(a) -> b -> c -> d -> e 化简为 prev(a) -> corner -> e
+                if (i + 3 < len(pts) and not pts[i]['work_id']
+                        and not pts[i + 1]['work_id'] and not pts[i + 2]['work_id']):
+                    a, b, c, d, e = prev, pts[i], pts[i + 1], pts[i + 2], pts[i + 3]
+                    if a['y_mm'] == b['y_mm'] and d['x_mm'] == e['x_mm']:
+                        corner = dict(b, x_mm=e['x_mm'], y_mm=a['y_mm'], work_id=0, flags=0)
+                    elif a['x_mm'] == b['x_mm'] and d['y_mm'] == e['y_mm']:
+                        corner = dict(b, x_mm=a['x_mm'], y_mm=e['y_mm'], work_id=0, flags=0)
+                    else:
+                        corner = None
+                    if (corner is not None
+                            and len({p['travel_yaw_deg'] for p in (b, c, d, e)}) == 1
+                            and abs(corner['x_mm'] - b['x_mm']) + abs(corner['y_mm'] - b['y_mm']) <= OUTER_LANE_MAX_SHIFT_MM
+                            and abs(corner['x_mm'] - d['x_mm']) + abs(corner['y_mm'] - d['y_mm']) <= OUTER_LANE_MAX_SHIFT_MM):
+                        cand = ([e] if xy(corner) in (xy(a), xy(e)) else [corner, e])
+                        try:
+                            check_path(a, cand)
+                        except ValueError:
+                            pass
+                        else:
+                            pts[i:i + 4] = cand
+                            changed = True
+                            continue
+                i += 1
+        return pts
+
     for segment in route['segments']:
         first = len(points)
+        seg_start = actual
+        seg_points = []
         for point in route['points'][segment['first_point_index']:segment['last_point_index'] + 1]:
             if xy(point) == xy(previous) and not point['work_id'] and not point.get('flags'):
                 continue
@@ -493,8 +532,12 @@ def _offset_outer_lanes(route, field_map, occupied_rects_mm, axis_leg_is_clear):
                     break
             else:
                 raise ValueError(f'no clear outer-lane connection to {xy(point)}') from failure
-            points.extend(leg)
+            seg_points.extend(leg)
             previous, actual = point, candidate
+        seg_points = simplify_segment(seg_start, seg_points)
+        points.extend(seg_points)
+        if seg_points:
+            actual = seg_points[-1]
         segments.append(dict(segment, first_point_index=first, last_point_index=len(points) - 1))
 
     route.update(points=points, segments=segments, outer_lane_clearance_enabled=True)
@@ -544,5 +587,108 @@ def first_segment_only(route):
     result['points'] = result['points'][:result['segments'][0]['last_point_index']+1]
     result['segments'] = result['segments'][:1]
     result['execution_scope'] = 'first_segment_only'
+    upload_payload(result)
+    return result
+
+
+def apply_coordinate_overrides(route, overrides):
+    """在几何校验通过的规划路线上，按实车标定覆盖指定工位/转接点坐标，并清理重合与回头短切点。"""
+    if not overrides:
+        return route
+    if not isinstance(overrides, dict):
+        raise ValueError('coordinate_overrides must be a dict')
+    work_overrides = {}
+    for key, xy in (overrides.get('work_points') or {}).items():
+        if not isinstance(xy, (list, tuple)) or len(xy) != 2:
+            raise ValueError(f'invalid work_points override for {key}')
+        work_overrides[int(key)] = (int(round(xy[0])), int(round(xy[1])))
+    transit_overrides = {}
+    for key, xy in (overrides.get('transit_points') or {}).items():
+        if not isinstance(xy, (list, tuple)) or len(xy) != 2:
+            raise ValueError(f'invalid transit_points override for {key}')
+        parts = [int(p.strip()) for p in str(key).split(',')]
+        if len(parts) != 2:
+            raise ValueError(f'invalid transit_points key {key}')
+        transit_overrides[(parts[0], parts[1])] = (int(round(xy[0])), int(round(xy[1])))
+
+    result = deepcopy(route)
+    pts = result['points']
+    orig_xy = [(p['x_mm'], p['y_mm']) for p in pts]
+
+    for p in pts:
+        wid = p.get('work_id', 0)
+        if wid and wid in work_overrides:
+            p['x_mm'], p['y_mm'] = work_overrides[wid]
+        elif not wid and (p['x_mm'], p['y_mm']) in transit_overrides:
+            p['x_mm'], p['y_mm'] = transit_overrides[(p['x_mm'], p['y_mm'])]
+
+    # 1. 保持紧邻覆盖工位点的正交短切点对齐；若新工位本身已比短切点更靠外（如 103 从 2050 移到 2150），
+    #    直接把短切点与紧邻外环拐角推平到新坐标，消除回头折返（如 2150 -> 2070 -> 2070）。
+    for i, p in enumerate(pts):
+        wid = p.get('work_id', 0)
+        if not wid or wid not in work_overrides:
+            continue
+        ox, oy = orig_xy[i]
+        nx, ny = p['x_mm'], p['y_mm']
+        for step in (-1, 1):
+            j = i + step
+            if not (0 <= j < len(pts)) or pts[j].get('work_id', 0):
+                continue
+            jx, jy = orig_xy[j]
+            if (jx, jy) in transit_overrides:
+                continue
+            if jx == ox and jy != oy and abs(jy - oy) <= 100:
+                pts[j]['x_mm'] = nx
+                # 对于原料区 (102/105) 和粗加工区 (103/106) 紧邻的外环短切点（如 (1200, 300) 或 (1200, 2070)），
+                # 直接推平到工位新 Y 坐标，并把紧邻的同 Y 外环拐点（如 (300, 300)/(2070, 300)/(2070, 2070)）一并拉齐，
+                # 消除 20mm~70mm 的多余短切折返；其他工位在同向超出时也推平。
+                flatten = (wid in (102, 103, 105, 106)) or ((jy - oy) * (ny - oy) > 0 and abs(ny - oy) >= abs(jy - oy))
+                if flatten:
+                    pts[j]['y_mm'] = ny
+                    k = j + step
+                    if 0 <= k < len(pts) and not pts[k].get('work_id', 0) and pts[k]['y_mm'] == jy:
+                        pts[k]['y_mm'] = ny
+            elif jy == oy and jx != ox and abs(jx - ox) <= 250:
+                pts[j]['y_mm'] = ny
+                if (jx - ox) * (nx - ox) > 0 and abs(nx - ox) >= abs(jx - ox):
+                    pts[j]['x_mm'] = nx
+                    k = j + step
+                    if 0 <= k < len(pts) and not pts[k].get('work_id', 0) and pts[k]['x_mm'] == jx:
+                        pts[k]['x_mm'] = nx
+
+    # 2. 按段重建航点：自动删掉与前后点重合的多余非工位转接点，并将任何残留斜线拆成纯正交（先走短轴回中线，再走长轴直线）
+    approach_rpm = result.get('approach_rpm', 30)
+    new_points = []
+    new_segments = []
+    prev_xy = (result['initial_pose']['x_mm'], result['initial_pose']['y_mm'])
+    for seg in result['segments']:
+        seg_pts = pts[seg['first_point_index']:seg['last_point_index'] + 1]
+        first = len(new_points)
+        kept = []
+        for idx, pt in enumerate(seg_pts):
+            cur_xy = (pt['x_mm'], pt['y_mm'])
+            if not pt.get('work_id', 0) and not pt.get('flags', 0):
+                if cur_xy == prev_xy:
+                    continue
+                if idx + 1 < len(seg_pts) and cur_xy == (seg_pts[idx + 1]['x_mm'], seg_pts[idx + 1]['y_mm']):
+                    continue
+            px, py = prev_xy
+            cx, cy = cur_xy
+            if px != cx and py != cy:
+                short_rpm = min(pt['move_rpm'], approach_rpm)
+                if abs(cx - px) <= abs(cy - py):
+                    elbow = dict(pt, x_mm=cx, y_mm=py, work_id=0, flags=0, move_rpm=short_rpm)
+                else:
+                    elbow = dict(pt, x_mm=px, y_mm=cy, work_id=0, flags=0, move_rpm=short_rpm)
+                kept.append(elbow)
+            kept.append(pt)
+            prev_xy = cur_xy
+        new_points.extend(kept)
+        new_segments.append(dict(seg, first_point_index=first, last_point_index=len(new_points) - 1))
+
+    result['points'] = new_points
+    result['segments'] = new_segments
+    result['coordinate_overrides'] = deepcopy(overrides)
+    configure_work_heading_mode(result, result.get('work_heading_mode_enabled', False))
     upload_payload(result)
     return result

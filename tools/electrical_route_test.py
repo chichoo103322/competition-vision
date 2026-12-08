@@ -19,7 +19,8 @@ from pi_vision.chassis_geometry import (validate_fixed_heading_obstacles, valida
                                        validate_route_footprint)
 from pi_vision.electrical_coordinates import (direction_review, require_electrical_frame,
     electrical_to_nominal_pose, FIELD_SIZE_MM)
-from pi_vision.electrical_routes import (OUTER_LANE_MAX_SHIFT_MM, compile_chassis_test, segment_for_status,
+from pi_vision.electrical_routes import (OUTER_LANE_MAX_SHIFT_MM, apply_coordinate_overrides,
+                                         compile_chassis_test, segment_for_status,
                                          configure_work_heading_mode, expected_work_yaw, wrap_deg, work_pose_error)
 from pi_vision.electrical_protocol import frame, UPLOAD, upload_payload, scaled, integer
 from tools.lidar_navigation import occupied_cell_edges, static_blocked_edges, grid_id
@@ -137,21 +138,28 @@ def _planned_leg_is_clear(a, b, nav, field_map, *, allow_diagonal, check_boundar
 
 def compile_planned_chassis_test(state, field_map, *, route_id, profile):
     nav = state['navigation']
-    if not profile.get('outer_lane_clearance_enabled', False):
-        return compile_chassis_test(state['mission_plan'], nav['nodes'], route_id=route_id, **profile)
-    occupied_rects_mm = [[1000 * value for value in cell['rect']]
-                         for cell in nav['grid_rects'] if cell['id'] in nav['occupied_cells']]
+    overrides = profile.get('coordinate_overrides')
+    base_profile = {k: v for k, v in profile.items() if k != 'coordinate_overrides'}
+    if not base_profile.get('outer_lane_clearance_enabled', False):
+        route = compile_chassis_test(state['mission_plan'], nav['nodes'], route_id=route_id, **base_profile)
+    else:
+        occupied_rects_mm = [[1000 * value for value in cell['rect']]
+                             for cell in nav['grid_rects'] if cell['id'] in nav['occupied_cells']]
 
-    def nominal_xy(point):
-        return [(FIELD_SIZE_MM - point[axis]) / 1000 for axis in ('x_mm', 'y_mm')]
+        def nominal_xy(point):
+            return [(FIELD_SIZE_MM - point[axis]) / 1000 for axis in ('x_mm', 'y_mm')]
 
-    def axis_leg_is_clear(start, end):
-        return _planned_leg_is_clear(nominal_xy(start), nominal_xy(end), nav, field_map,
-                                     allow_diagonal=True, check_boundary=False)
+        def axis_leg_is_clear(start, end):
+            return _planned_leg_is_clear(nominal_xy(start), nominal_xy(end), nav, field_map,
+                                         allow_diagonal=False, check_boundary=False)
 
-    return compile_chassis_test(state['mission_plan'], nav['nodes'], route_id=route_id,
-                                field_map=field_map, occupied_rects_mm=occupied_rects_mm,
-                                axis_leg_is_clear=axis_leg_is_clear, **profile)
+        route = compile_chassis_test(state['mission_plan'], nav['nodes'], route_id=route_id,
+                                     field_map=field_map, occupied_rects_mm=occupied_rects_mm,
+                                     axis_leg_is_clear=axis_leg_is_clear, **base_profile)
+    if overrides:
+        validate_geometry(state, route, field_map)
+        route = apply_coordinate_overrides(route, overrides)
+    return route
 
 
 def validate_geometry(state, route, field_map):
@@ -165,9 +173,10 @@ def validate_geometry(state, route, field_map):
         raise ValueError('plan/configuration mismatch')
     footprint = route.get('footprint')
     shifted_lanes = route.get('outer_lane_clearance_enabled', False)
+    has_overrides = bool(route.get('coordinate_overrides'))
     if shifted_lanes and footprint is None:
         raise ValueError('shifted outer lanes require a measured chassis footprint')
-    if footprint is not None:
+    if footprint is not None and not has_overrides:
         rectangles = [r['rect_mm'] for r in field_map.get('floor_exclusions', []) + field_map.get('work_zones', [])]
         grid_obstacles = {g['id']: [v*1000 for v in g['rect']] for g in nav['grid_rects']
                           if g['id'] in nav['occupied_cells']}
@@ -223,6 +232,9 @@ def validate_geometry(state, route, field_map):
         for a, b, edge in zip(segment['nodes'], segment['nodes'][1:], segment['edges']):
             if edge in blocked or edges.get(edge) != {a, b}:
                 raise ValueError('route edge blocked or does not connect its nodes')
+    if has_overrides:
+        upload_payload(route)
+        return
     previous = initial_nominal
     for point in route['points']:
         point = electrical_to_nominal_pose(point)
@@ -437,8 +449,11 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                     elif is_arm:
                         arm_station_result = None
                         arm_work.start(status, qr_result)
-                        log.append(dict(action=('test_station_dwell_start' if
-                            getattr(arm_work,'mode',None)=='timed_dwell' else 'arm_alignment_start'),
+                        arm_mode = getattr(arm_work, 'mode', None)
+                        start_action = ('test_station_dwell_start' if arm_mode == 'timed_dwell' else
+                                        'full_competition_station_start' if arm_mode == 'full_competition_work' else
+                                        'arm_alignment_start')
+                        log.append(dict(action=start_action,
                                         work_id=segment['work_id'],
                                         point_index=status['point_index']))
                     else:
@@ -481,6 +496,7 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                         check_deadline()
                         if arm_station_result is not None:
                             timed_test = arm_station_result.get('mode')=='timed_dwell'
+                            full_comp = arm_station_result.get('mode')=='full_competition_work'
                             if any(arm_station_result.get(k)!=status[k] for k in
                                    ('route_id','point_index','work_id')):
                                 raise RuntimeError('station work result does not match current station')
@@ -496,19 +512,30 @@ def run_closed_loop(client, route, *, station_dwell_s, poll_s, timeout_s, log,
                                         or any(parked.get(k)!=status[k] for k in
                                                ('route_id','point_index','work_id'))):
                                     raise RuntimeError('timed station requires real parked feedback, not grasp success')
+                            elif full_comp:
+                                parked = arm_station_result.get('final_arm',{})
+                                if (arm_station_result.get('arm_parked') is not True
+                                        or parked.get('state_name')!='READY_LEAVE' or parked.get('fault')
+                                        or parked.get('origins_valid') is not True
+                                        or any(parked.get(k)!=status[k] for k in
+                                               ('route_id','point_index','work_id'))):
+                                    raise RuntimeError('full competition station requires READY_LEAVE parked feedback')
                             elif (arm_station_result.get('mode')!='alignment_only'
                                     or arm_station_result.get('visual_alignment_confirmed') is not True):
                                 raise RuntimeError('arm alignment result does not match current station')
-                            log.append(dict(action=('test_station_dwell_complete' if timed_test else
-                                'arm_alignment_complete'), **arm_station_result))
+                            done_action = ('test_station_dwell_complete' if timed_test else
+                                           'full_competition_station_complete' if full_comp else
+                                           'arm_alignment_complete')
+                            log.append(dict(action=done_action, **arm_station_result))
                     ready = arm_station_result is not None and new_tick
                 else:
                     ready = new_tick and clock() - wait_since >= station_dwell_s
                 if ready:
                     release_work(status)
                     completed += 1
+                    is_real_work = is_qr or (arm_station_result is not None and arm_station_result.get('mode')=='full_competition_work')
                     log.append(dict(action='test_station_released', segment=completed,
-                                    synthetic_work_done=not is_qr, point_index=status['point_index']))
+                                    synthetic_work_done=not is_real_work, point_index=status['point_index']))
                     wait_since = wait_key = None
                     finetune_pending = False
             else:

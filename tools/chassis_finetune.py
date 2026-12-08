@@ -159,7 +159,8 @@ def _select_unnumbered_reference_sample(valid_pts, reference):
     return (observed[index], ordered[index][1]), 'partial_three_ring_geometry'
 
 
-def _reference_sample(state, reference, acquired_not_before_s, *, allow_partial_rings=True):
+def _reference_sample(state, reference, acquired_not_before_s, *, allow_partial_rings=True,
+                      preferred_number=None):
     """返回同编号环的原图观测及停车基准；无编号残弧时可按拟合圆心兜底。"""
     valid_pts, numbered, reason = _ring_points(state, acquired_not_before_s)
     if reason:
@@ -170,7 +171,9 @@ def _reference_sample(state, reference, acquired_not_before_s, *, allow_partial_
         return None, 'visual_reference_camera_mismatch'
     if len(numbered[2]) > 1:
         return None, 'position_2_ambiguous'
-    for number in (2, 1, 3):
+    order = ((preferred_number, *(n for n in (2, 1, 3) if n != preferred_number))
+             if preferred_number in (1, 2, 3) else (2, 1, 3))
+    for number in order:
         if len(numbered[number]) == 1:
             return (numbered[number][0], reference['rings_px'][str(number)]), f'position_{number}'
     if any(len(pts) > 1 for pts in numbered.values()):
@@ -343,12 +346,19 @@ class ChassisFineTuner:
         self.legacy_grace_s = float(self.settings.get('legacy_grace_s', 0.45))
         self.observe_timeout_s = float(self.settings.get('observe_timeout_s', 4.0))
         self.arm_prepare_timeout_s = float(self.settings.get('arm_prepare_timeout_s', 12.0))
-        self.settle_after_move_s = float(self.settings.get('settle_after_move_s', 0.65))
+        self.settle_after_move_s = float(self.settings.get('settle_after_move_s', 0.20))
         self.arrival_tolerance_mm = float(self.settings.get('arrival_tolerance_mm', 150.0))
-        # 多帧中值确认参数（与云台 RingObserver 一致，抑制单帧抖动）
+        # 多帧中值确认参数：大偏差（>20mm）用 2 帧快速拉近，小偏差/回锚用 3 帧严中值
         self.visual_confirm_frames = max(1, int(self.settings.get('visual_confirm_frames', 3)))
         self.visual_confirm_span_s = float(self.settings.get('visual_confirm_span_s', 0.12))
         self.visual_max_jitter_px = float(self.settings.get('visual_max_jitter_px', 2.5))
+        self.visual_coarse_confirm_frames = max(
+            1, min(self.visual_confirm_frames, int(self.settings.get('visual_coarse_confirm_frames', 2)))
+        )
+        self.visual_coarse_error_mm = float(self.settings.get('visual_coarse_error_mm', 20.0))
+        self.visual_coarse_confirm_span_s = float(
+            self.settings.get('visual_coarse_confirm_span_s', min(self.visual_confirm_span_s, 0.06))
+        )
 
         # 相机世界坐标系(云台原点伸出+wx朝车体正右侧-Y、+wy朝车尾-X)到车体(dx_forward, dy_left)的默认映射：
         # dx_body = -dw_y, dy_body = -dw_x，即 swap_xy=True, sign_x=-1.0, sign_y=-1.0
@@ -413,6 +423,7 @@ class ChassisFineTuner:
             settle_until=0.0,
             visual_samples=[],
             last_vision_seq=None,
+            locked_ring_number=None,
             stack_candidates=stack_candidates,
             stack_candidate_idx=0,
             stack_color_selected=None,
@@ -453,6 +464,7 @@ class ChassisFineTuner:
                 reference,
                 act['observe_since'],
                 allow_partial_rings=self.allow_partial_rings,
+                preferred_number=act.get('locked_ring_number'),
             )
         obs = (state or {}).get('ring_observation') or {}
         seq = (obs.get('session_id'), obs.get('capture_epoch'), obs.get('source_sequence'))
@@ -469,29 +481,53 @@ class ChassisFineTuner:
         act['last_vision_seq'] = seq
         pixel, reference_px = sample
         samples.append((float(stamp), pixel, source))
+        extra_meta = dict(ring_source=source, station=station)
+        if reference_station is not None:
+            extra_meta['reference_station'] = reference_station
+        return self._confirm_visual_samples(samples, reference_px, extra_meta)
+
+    def _pixel_to_body_delta(self, pixel_xy, reference_px):
+        dw = self.origin_model.predict_world(pixel_xy) - self.origin_model.predict_world(reference_px)
+        raw_x, raw_y = (float(dw[1]), float(dw[0])) if self.vision_swap_xy else (float(dw[0]), float(dw[1]))
+        return self.vision_sign_x * raw_x, self.vision_sign_y * raw_y
+
+    def _confirm_visual_samples(self, samples, reference_px, extra_meta):
         if len(samples) > self.visual_confirm_frames:
             samples.pop(0)
-        if len(samples) < self.visual_confirm_frames:
-            return None, dict(reason='confirming_frames', collected=len(samples), required=self.visual_confirm_frames)
-        span_s = samples[-1][0] - samples[0][0]
         pts = np.asarray([s[1] for s in samples], dtype=float)
+        span_s = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
         jitter_px = float(np.ptp(pts, axis=0).max()) if len(pts) > 1 else 0.0
+
+        if len(samples) < self.visual_confirm_frames:
+            if (self.visual_coarse_confirm_frames < self.visual_confirm_frames
+                    and self.visual_coarse_error_mm > 0
+                    and len(samples) >= self.visual_coarse_confirm_frames
+                    and span_s >= self.visual_coarse_confirm_span_s
+                    and jitter_px <= self.visual_max_jitter_px):
+                med_px = np.median(pts, axis=0)
+                dx_mm, dy_mm = self._pixel_to_body_delta(med_px, reference_px)
+                if math.hypot(dx_mm, dy_mm) > self.visual_coarse_error_mm:
+                    meta = dict(
+                        extra_meta,
+                        pixel=med_px.round(2).tolist(),
+                        confirm_frames=len(samples),
+                        confirm_mode='coarse',
+                        jitter_px=round(jitter_px, 2),
+                    )
+                    return (dx_mm, dy_mm, 0.0), meta
+            return None, dict(reason='confirming_frames', collected=len(samples), required=self.visual_confirm_frames)
+
         if self.visual_confirm_frames > 1 and (span_s < self.visual_confirm_span_s or jitter_px > self.visual_max_jitter_px):
             return None, dict(reason='confirming_stability', span_s=round(span_s, 3), jitter_px=round(jitter_px, 2))
         med_px = np.median(pts, axis=0)
-        dw = self.origin_model.predict_world(med_px) - self.origin_model.predict_world(reference_px)
-        raw_x, raw_y = (float(dw[1]), float(dw[0])) if self.vision_swap_xy else (float(dw[0]), float(dw[1]))
-        dx_mm = self.vision_sign_x * raw_x
-        dy_mm = self.vision_sign_y * raw_y
+        dx_mm, dy_mm = self._pixel_to_body_delta(med_px, reference_px)
         meta = dict(
-            ring_source=source,
-            station=station,
+            extra_meta,
             pixel=med_px.round(2).tolist(),
             confirm_frames=len(samples),
+            confirm_mode='fine',
             jitter_px=round(jitter_px, 2),
         )
-        if reference_station is not None:
-            meta['reference_station'] = reference_station
         return (dx_mm, dy_mm, 0.0), meta
 
     def _compute_stack_material_delta(self, act):
@@ -584,32 +620,15 @@ class ChassisFineTuner:
             samples.clear()
         act['last_vision_seq'] = seq
         samples.append((float(stamp), pixel, source))
-        if len(samples) > self.visual_confirm_frames:
-            samples.pop(0)
-        if len(samples) < self.visual_confirm_frames:
-            return None, dict(reason='confirming_frames', collected=len(samples), required=self.visual_confirm_frames)
-        span_s = samples[-1][0] - samples[0][0]
-        pts = np.asarray([s[1] for s in samples], dtype=float)
-        jitter_px = float(np.ptp(pts, axis=0).max()) if len(pts) > 1 else 0.0
-        if self.visual_confirm_frames > 1 and (span_s < self.visual_confirm_span_s or jitter_px > self.visual_max_jitter_px):
-            return None, dict(reason='confirming_stability', span_s=round(span_s, 3), jitter_px=round(jitter_px, 2))
-        med_px = np.median(pts, axis=0)
-        dw = self.origin_model.predict_world(med_px) - self.origin_model.predict_world(reference_px)
-        raw_x, raw_y = (float(dw[1]), float(dw[0])) if self.vision_swap_xy else (float(dw[0]), float(dw[1]))
-        dx_mm = self.vision_sign_x * raw_x
-        dy_mm = self.vision_sign_y * raw_y
-        meta = dict(
+        extra_meta = dict(
             ring_source=source,
             station=station,
             position_id=pos_id,
             color_id=color_id,
-            pixel=med_px.round(2).tolist(),
-            confirm_frames=len(samples),
-            jitter_px=round(jitter_px, 2),
         )
         if reference_station is not None:
-            meta['reference_station'] = reference_station
-        return (dx_mm, dy_mm, 0.0), meta
+            extra_meta['reference_station'] = reference_station
+        return self._confirm_visual_samples(samples, reference_px, extra_meta)
 
     def _compute_home_lidar_delta(self):
         template = self.home_templates.get(self.start_zone)
@@ -817,6 +836,10 @@ class ChassisFineTuner:
             dx_mm=round(dx_mm), dy_mm=round(dy_mm), dyaw_deg=round(dyaw_deg, 2),
             confidence=800,
         )
+        if act.get('locked_ring_number') is None:
+            src_name = str(meta.get('ring_source', ''))
+            if src_name in ('position_1', 'position_2', 'position_3'):
+                act['locked_ring_number'] = int(src_name.split('_')[1])
         act['waiting_motion'] = True
         act['saw_phase7'] = False
         act['sent_at'] = now

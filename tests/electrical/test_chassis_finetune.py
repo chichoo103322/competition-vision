@@ -217,7 +217,8 @@ def test_chassis_finetuner_visual_phase7_multiframe_median_and_right_arm_mapping
         FakeArmClient(),
         {'reference_ring2_px': [685.0, 560.0], 'visual_tolerance_mm': 6.0,
          'observe_timeout_s': 3.0, 'settle_after_move_s': 0.5,
-         'visual_confirm_frames': 3, 'visual_confirm_span_s': 0.1},
+         'visual_confirm_frames': 3, 'visual_coarse_confirm_frames': 3,
+         'visual_confirm_span_s': 0.1},
         fetch_vision=fetch_vision, origin_model=model, clock=lambda: now[0],
     )
     status = {'route_id': 9, 'point_index': 4, 'work_id': 103, 'state': 3, 'phase': 4}

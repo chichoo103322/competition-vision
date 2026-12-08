@@ -443,6 +443,112 @@ class StackTrial(RingTrial):
         self.record('stack_sequence_completed', **result)
         return result
 
+    def run_station(self, status, color_order):
+        """整车路线模式：在 STM32 自动切入 WAIT_VISION (work_id=107) 后，逐色识别底层物料并码垛。"""
+        work_id = int(status['work_id'])
+        if work_id != 107:
+            raise ValueError(f'整车第二轮码垛仅支持 work_id=107，当前 {work_id}')
+        color_order = [int(c) for c in color_order]
+        if len(color_order) != 3 or len(set(color_order)) != 3:
+            raise ValueError(f'码垛颜色顺序须包含 3 个互不相同的颜色，当前 {color_order}')
+        self.context = (int(status['route_id']), int(status['point_index']), work_id)
+        self.command = 0
+        self.results = []
+        self.started = True
+        ready_arm = self.wait_arm('WAIT_VISION', ('PREPARING',), timeout=20)
+        if not ready_arm.get('tray_enabled') or ready_arm.get('tray_uncertain'):
+            raise RuntimeError(f'电控托盘未启用或状态不确定: {ready_arm}')
+        tray_count = ready_arm.get('tray_count')
+        if tray_count != 3:
+            raise RuntimeError(f'暂存区码垛要求托盘满载 3 块，当前 tray_count={tray_count}')
+
+        def _predict_at_pose(pixel, arm_pose):
+            horiz = [arm_pose['yaw_cdeg'], arm_pose['reach_cdeg']]
+            world = self.origin_model.predict_world(pixel, horizontal_cdeg=horiz)
+            target = self.origin_model.predict_target(
+                pixel,
+                horizontal_cdeg=horiz,
+                calibration=self.calibration,
+                follow_controller=self.follow_controller,
+                radial_offset_mm=self.radial_offset_mm,
+                tangent_offset_mm=self.tangent_offset_mm,
+                yaw_offset_deg=self.yaw_offset_deg,
+            )
+            return world, target
+
+        csv_rows = []
+        try:
+            for idx, color_id in enumerate(color_order):
+                slot = idx + 1
+                floor = self.clock() + (0.15 if idx > 0 else 0.0)
+                px, cand = self.stack_observer.observe_color(
+                    color_id, floor=floor, health=self.checked_arm,
+                )
+                obs_pose = self.checked_arm()
+                w, target = _predict_at_pose(px, obs_pose)
+                self.record('stack_target_confirmed', slot=slot, color_id=color_id,
+                            color_name=COLORS[color_id], work_id=work_id,
+                            pose_cdeg=[obs_pose['z_cdeg'], obs_pose['yaw_cdeg'], obs_pose['reach_cdeg']],
+                            base_px=[round(float(px[0]), 2), round(float(px[1]), 2)],
+                            base_radius_px=round(cand.base_radius_px, 2),
+                            fit_residual_px=round(cand.fit_residual_px, 2),
+                            world_mm=[round(float(w[0]), 2), round(float(w[1]), 2)],
+                            target_cdeg=target, place_z_cdeg=self.place_z_cdeg,
+                            jitter_px=round(self.stack_observer.jitter_px, 2))
+                if self.save_snapshot is not None and self.stack_observer.last_frame is not None:
+                    self.save_snapshot(slot, color_id, px, cand, target, self.stack_observer.last_frame)
+                csv_rows.append(dict(
+                    slot=slot, color_id=color_id, color_name=COLORS[color_id],
+                    obs_z_cdeg=obs_pose['z_cdeg'], obs_yaw_cdeg=obs_pose['yaw_cdeg'],
+                    obs_reach_cdeg=obs_pose['reach_cdeg'],
+                    base_u_px=round(float(px[0]), 2), base_v_px=round(float(px[1]), 2),
+                    base_radius_px=round(cand.base_radius_px, 2),
+                    fit_residual_px=round(cand.fit_residual_px, 2),
+                    world_x_mm=round(float(w[0]), 2), world_y_mm=round(float(w[1]), 2),
+                    target_yaw_cdeg=target[1], target_reach_cdeg=target[2],
+                    place_z_cdeg=self.place_z_cdeg,
+                    target_yaw_deg=round(target[1] / 300.0, 3),
+                    target_reach_mm=round(target[2] * 113.1 / 36000.0, 2),
+                ))
+                placed = self.place_to_ring(slot, target, tray_count)
+                tray_count = placed.get('tray_count', tray_count - 1)
+                self.results.append(dict(
+                    slot=slot,
+                    color_id=color_id,
+                    color_name=COLORS[color_id],
+                    base_px=[float(px[0]), float(px[1])],
+                    place_target_cdeg=[self.place_z_cdeg, target[1], target[2]],
+                    placed_tray_count=tray_count,
+                    reobserved_before_place=(idx > 0),
+                    physical_place_completed=True,
+                ))
+        finally:
+            if csv_rows:
+                csv_path = self._save_stack_csv(csv_rows)
+                self.record('stack_csv_saved', path=str(csv_path), rows=len(csv_rows))
+
+        self.command += 1
+        self.client.arm_finish(*self.context, self.command)
+        final_arm = self.wait_arm('READY_LEAVE', ('PARKING',), timeout=40)
+        if final_arm.get('tray_count') != 0:
+            raise RuntimeError(f'码垛结束时托盘计数异常：期望 0，实际 {final_arm.get("tray_count")}')
+        result = dict(
+            mode='full_competition_work',
+            station='storage_stacking',
+            route_id=self.context[0],
+            point_index=self.context[1],
+            work_id=work_id,
+            color_order=color_order,
+            positions=list(self.results),
+            place_z_cdeg=self.place_z_cdeg,
+            arm_parked=True,
+            physical_place_completed=True,
+            physical_grasp_completed=False,
+            final_arm=final_arm,
+        )
+        self.record('stack_station_completed', **result)
+        return result
+
 
 def _draw_stack_snapshot(path, slot, color_id, px, cand, target, frame):
     img = frame.copy()

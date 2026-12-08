@@ -1056,6 +1056,128 @@ class RingTrial(ArmTrial):
         return dict(order=order, positions=self.results, physical_place_completed=False,
                     final_arm=self.checked_arm())
 
+    def run_station(self, status, order):
+        """整车路线模式：在 STM32 自动切入 WAIT_VISION 后，用原点模型逐环放置（103/106 放完回抓，104 仅放置）。"""
+        if not self.real_tray or self.origin_model is None:
+            raise RuntimeError('整车圆环作业需要 real_tray=True 且加载 origin_model')
+        work_id = int(status['work_id'])
+        if work_id not in (103, 104, 106):
+            raise ValueError(f'圆环放置/回抓仅支持 work_id=103/104/106，当前 {work_id}')
+        order = [int(p) for p in order]
+        if len(order) != 3 or set(order) != {1, 2, 3}:
+            raise ValueError(f'圆环顺序须为 1/2/3 的排列，当前 {order}')
+        self.survey_residuals = {}
+        self.context = (int(status['route_id']), int(status['point_index']), work_id)
+        self.command = 0
+        self.results = []
+        self.started = True
+        ready_arm = self.wait_arm('WAIT_VISION', ('PREPARING',), timeout=20)
+        if not ready_arm.get('tray_enabled') or ready_arm.get('tray_uncertain'):
+            raise RuntimeError(f'电控托盘未启用或状态不确定: {ready_arm}')
+        tray_count = ready_arm.get('tray_count')
+        if tray_count != 3:
+            raise RuntimeError(f'圆环作业要求托盘满载 3 块，当前 tray_count={tray_count}')
+
+        points = {}
+        world = {}
+        targets = {}
+        init_targets = {}
+        placed_items = {}
+
+        def photo_health(expected_state):
+            arm = self.checked_arm()
+            if arm['state_name'] != expected_state or arm['fault'] or abs(arm['z_cdeg']) > 450:
+                raise RuntimeError(f'云台未停稳在可拍照高度 (state={arm["state_name"]}, z_cdeg={arm["z_cdeg"]})')
+            return arm
+
+        try:
+            for idx, position in enumerate(order):
+                expected_state = 'WAIT_VISION' if idx == 0 else 'PLACED'
+                floor = self.clock() + (0.15 if idx > 0 else 0.0)
+                obs = self.observer.observe(
+                    {position}, all_rings=False, floor=floor,
+                    health=lambda st=expected_state: photo_health(st), timeout=15,
+                )
+                arm = photo_health(expected_state)
+                if self.clock() - self.observer.acquired_at >= 0.8:
+                    raise RuntimeError(f'圆环 {position} 观测已过期')
+                pixel = obs[position]
+                horiz = [arm['yaw_cdeg'], arm['reach_cdeg']]
+                w = self.origin_model.predict_world(pixel, horizontal_cdeg=horiz)
+                t = self.origin_model.predict_target(
+                    pixel,
+                    horizontal_cdeg=horiz,
+                    calibration=self.calibration,
+                    follow_controller=self.follow_controller,
+                    radial_offset_mm=self.radial_offset_mm,
+                    tangent_offset_mm=self.tangent_offset_mm,
+                    yaw_offset_deg=self.yaw_offset_deg,
+                )
+                points[position] = pixel
+                world[position] = w
+                targets[position] = t
+                init_targets[position] = list(t)
+                self.record('origin_ring_confirmed', position=position, work_id=work_id,
+                            pose_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']],
+                            center_px=[round(float(v), 2) for v in pixel],
+                            world_mm=[round(float(v), 2) for v in w],
+                            target_cdeg=t, place_z_cdeg=self.place_z_cdeg,
+                            reload_z_cdeg=self.reload_z_cdeg,
+                            confirmation_frames=self.observer.confirmation_frames,
+                            jitter_px=self.observer.jitter_px)
+                placed = self.place_to_ring(position, t, tray_count)
+                tray_count = placed['tray_count']
+                item = dict(
+                    position=position,
+                    center_px=pixel.tolist(),
+                    place_target_cdeg=[self.place_z_cdeg, t[1], t[2]],
+                    placed_tray_count=tray_count,
+                    reobserved_before_place=(idx > 0),
+                    reloaded=False,
+                    physical_place_completed=True,
+                )
+                self.results.append(item)
+                placed_items[position] = item
+            if self.reload_after_place:
+                for position in order:
+                    picked = self.reload_from_ring(position, targets[position], tray_count)
+                    tray_count = picked['tray_count']
+                    placed_items[position].update(
+                        reloaded=True,
+                        reload_z_cdeg=self.reload_z_cdeg,
+                        reload_tray_count=tray_count,
+                    )
+        finally:
+            completed_order = [p for p in order if p in points]
+            if completed_order:
+                self.save_coordinates_csv(
+                    completed_order, points, init_targets, targets,
+                    use_survey=False, placed_items=placed_items, append_history=True,
+                )
+
+        self.command += 1
+        self.client.arm_finish(*self.context, self.command)
+        final_arm = self.wait_arm('READY_LEAVE', ('PARKING',), timeout=40)
+        expected_final_count = 3 if self.reload_after_place else 0
+        if final_arm.get('tray_count') != expected_final_count:
+            raise RuntimeError(f'结束时托盘计数异常：期望 {expected_final_count}，实际 {final_arm.get("tray_count")}')
+        result = dict(
+            mode='full_competition_work',
+            station='processing' if self.reload_after_place else 'storage_round1',
+            route_id=self.context[0],
+            point_index=self.context[1],
+            work_id=work_id,
+            order=order,
+            positions=list(self.results),
+            reloaded=self.reload_after_place,
+            arm_parked=True,
+            physical_place_completed=True,
+            physical_grasp_completed=bool(self.reload_after_place),
+            final_arm=final_arm,
+        )
+        self.record('ring_station_completed', **result)
+        return result
+
 
 def ensure_camera_free(source):
     path = Path(source).resolve(strict=True)

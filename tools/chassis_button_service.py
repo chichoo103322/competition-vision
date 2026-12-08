@@ -228,6 +228,15 @@ def make_chassis_finetuner(client, config, start_zone, emit):
     return ChassisFineTuner(client, merged, start_zone=start_zone, emit=emit)
 
 
+def make_full_competition_work(client, config, emit):
+    settings = config.get('full_competition_work')
+    if not isinstance(settings, dict) or settings.get('enabled') is not True:
+        return None
+    from tools.full_competition_work import FullCompetitionWork
+    output_root = Path(config.get('output_root', '.')) / 'full_competition_work'
+    return FullCompetitionWork(client, settings, output_root=output_root, emit=emit)
+
+
 def _test_route_poll_s(config):
     poll_s = config.get('test_route_poll_s', .2)
     if type(poll_s) not in (int, float) or not math.isfinite(poll_s) or poll_s <= 0:
@@ -254,10 +263,12 @@ def run_attempt(client, config, selected, emit, cancelled, backend=None):
 
 
 def _run_attempt(client, config, selected, emit, cancelled, backend=None, qr_work=None):
-    arm_work = make_test_station_work(client,config,emit,backend)
+    full_work = make_full_competition_work(client, config, emit) if backend is None else None
+    arm_work = full_work if full_work is not None else make_test_station_work(client, config, emit, backend)
     fine_tuner = make_chassis_finetuner(client, config, selected['area'], emit) if backend is None else None
-    # 当启用纯底盘微调测试模式（chassis_finetune.enabled=true）时，禁止触发机械臂抓放或对齐作业，确保只跑底盘全程。
-    allow_arm_actions = fine_tuner is None
+    # 整车比赛模式（full_competition_work.enabled=true）下允许底盘微调与云台抓放串行协作；
+    # 否则在纯底盘微调测试模式下禁止触发旧版机械臂对齐/转盘作业。
+    allow_arm_actions = fine_tuner is None and full_work is None
     arm_config = config.get('arm_alignment') or {}
     if backend is not None and arm_config.get('enabled'):
         raise ValueError('alignment-only test cannot be used as competition grasp feedback')

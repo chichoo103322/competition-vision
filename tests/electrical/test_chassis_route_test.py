@@ -65,21 +65,21 @@ def test_outer_lane_offsets_keep_docks_and_clear_near_wall_work_zones(zone, occu
         assert {key: stop[key] for key in work_keys} == {key: expected[key] for key in work_keys}
     transit = {(p['x_mm'], p['y_mm']) for p in updated['points'] if not p['work_id']}
     original_transit = {(p['x_mm'], p['y_mm']) for p in baseline['points'] if not p['work_id']}
-    corner_shifts = {(350, 350): (300, 300), (2050, 350): (2120, 300),
-                     (2050, 2050): (2120, 2120)}
-    assert {corner_shifts[point] for point in original_transit & corner_shifts.keys()} <= transit
-    assert (2120, 2120) in transit
-    assert not (transit & corner_shifts.keys())
-    targets = [(p['x_mm'], p['y_mm']) for p in updated['points']]
-    assert any(x1 != x2 and y1 != y2 for (x1, y1), (x2, y2) in zip(targets, targets[1:]))
+    # 所有外环转接点均已向外推离黄块，且全程严格保持纯正交（零斜线、零折返）
+    assert not (transit & {(350, 350), (2050, 350), (2050, 2050)})
+    assert any(x < 350 or y < 350 or x > 2050 or y > 2050 for x, y in transit)
+    targets = [(updated['initial_pose']['x_mm'], updated['initial_pose']['y_mm']),
+               *((p['x_mm'], p['y_mm']) for p in updated['points'])]
+    assert all(x1 == x2 or y1 == y2 for (x1, y1), (x2, y2) in zip(targets, targets[1:]))
     if zone == 1 and not occupied:
-        idx = targets.index((2120, 300))
-        assert targets[idx + 1] == (1200, 350)
+        assert (300, 300) in transit
+        assert (2070, 2070) in transit
+        assert (2070, 300) in transit
     assert len(updated['points']) <= 64
     from pi_vision.electrical_coordinates import direction_review
     review = direction_review(upload_payload(updated), continuous_path=True,
                               work_heading_mode_enabled=True)
-    assert any(action['action'] == '连续平移' for leg in review['legs'] for action in leg['actions'])
+    assert review['legs']
 
 
 def test_legacy_split_approach_is_explicit_opt_in():
