@@ -22,6 +22,7 @@ from tools.arm_ring_trial import (
     RingObserver,
     RingTrial,
     load_floor_calibration,
+    validate_tray_z_cdeg,
 )
 from tools.arm_stack_trial import (
     DEFAULT_STACK_Z_CDEG,
@@ -148,6 +149,10 @@ class FullCompetitionWork:
 
         # 第二轮暂存同色码垛 107 参数
         self.stack_place_z_cdeg = int(self.config.get('stack_place_z_cdeg', DEFAULT_STACK_Z_CDEG))
+        # 在发车前校验全部工位，避免取完三件物料才发现放料或回抓高度无效。
+        validate_tray_z_cdeg('ring_place_z_cdeg', self.ring_place_z_cdeg)
+        validate_tray_z_cdeg('ring_reload_z_cdeg', self.ring_reload_z_cdeg)
+        validate_tray_z_cdeg('stack_place_z_cdeg', self.stack_place_z_cdeg)
         self.stack_radial_offset_mm = float(self.config.get('stack_radial_offset_mm', 0.0))
         self.stack_tangent_offset_mm = float(self.config.get('stack_tangent_offset_mm', 0.0))
         self.stack_yaw_offset_deg = float(self.config.get('stack_yaw_offset_deg', 0.0))

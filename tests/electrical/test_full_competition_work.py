@@ -122,9 +122,21 @@ def test_full_competition_work_preflight_and_switch(tmp_path):
     assert work_ok.preflight() is True
 
 
+@pytest.mark.parametrize('field', ['ring_place_z_cdeg', 'ring_reload_z_cdeg', 'stack_place_z_cdeg'])
+@pytest.mark.parametrize('invalid', [-136801, 0])
+def test_station_z_checked_before_start(tmp_path, field, invalid):
+    cfg, *_ = _write_dummy_calibrations(tmp_path)
+    cfg[field] = -136800
+    FullCompetitionWork(None, cfg, output_root=tmp_path)
+    cfg[field] = invalid
+    with pytest.raises(ValueError, match=field):
+        FullCompetitionWork(None, cfg, output_root=tmp_path)
+
+
 def test_full_competition_eight_stage_orchestration(tmp_path, monkeypatch):
     """端到端模拟 101->108 全程：验证底盘微调先于云台作业，且各工位任务码组别与动作顺序严格符合比赛逻辑。"""
     cfg, cam, res, hsv_sha = _write_dummy_calibrations(tmp_path)
+    cfg.update(ring_place_z_cdeg=-135000, ring_reload_z_cdeg=-133200, stack_place_z_cdeg=-78300)
     calls = []
 
     def fake_three_color_run_station(self, status, order):
@@ -151,6 +163,7 @@ def test_full_competition_eight_stage_orchestration(tmp_path, monkeypatch):
         }
 
     def fake_ring_run_station(self, status, order):
+        assert self.reload_z_cdeg == -133200
         calls.append(('ring', status['work_id'], list(order), self.reload_after_place, self.place_z_cdeg, self.require_standalone_mode))
         return {
             'mode': 'full_competition_work',
@@ -315,12 +328,12 @@ def test_full_competition_eight_stage_orchestration(tmp_path, monkeypatch):
     assert calls == [
         ('material', 102, [1, 2, 3], True, True, False),
         ('finetune', 103, '123+312+321+231'),
-        ('ring', 103, [3, 1, 2], True, -127800, False),
+        ('ring', 103, [3, 1, 2], True, -135000, False),
         ('finetune', 104, '123+312+321+231'),
-        ('ring', 104, [3, 1, 2], False, -127800, False),
+        ('ring', 104, [3, 1, 2], False, -135000, False),
         ('material', 105, [3, 2, 1], True, True, False),
         ('finetune', 106, '123+312+321+231'),
-        ('ring', 106, [2, 3, 1], True, -127800, False),
+        ('ring', 106, [2, 3, 1], True, -135000, False),
         ('finetune', 107, '123+312+321+231'),
-        ('stack', 107, [3, 2, 1], -76500, False),
+        ('stack', 107, [3, 2, 1], -78300, False),
     ]

@@ -30,9 +30,14 @@ from tools.arm_three_color_trial import ArmTrial, FeedbackLevel, TrialTuning
 ORIGIN = [0, 0, 0]
 REACH_MM_PER_CDEG = 113.1 / 36000
 FIXED_DROP_MM = 100
-ARM_Z_MIN_CDEG = -130500
+ARM_Z_MIN_CDEG = -136800  # car_code 98766d6, arm_config.h: 152 mm × 900 cdeg/mm
 DEFAULT_PLACE_Z_CDEG = -127800
 TRAY_PARK = [0, 0, -19098]
+
+
+def validate_tray_z_cdeg(name, value):
+    if not ARM_Z_MIN_CDEG <= value < 0:
+        raise ValueError(f'{name} 超出电控固件允许范围 [{ARM_Z_MIN_CDEG}, 0)，当前 {value}')
 
 
 def placement_order(positions, task_code, station):
@@ -313,10 +318,8 @@ class RingTrial(ArmTrial):
         self.save_snapshot = save_snapshot
         self.follow_controller = bool(self.real_tray or self.align_tolerance_mm is not None)
         if self.real_tray:
-            if self.place_z_cdeg >= 0 or self.place_z_cdeg < ARM_Z_MIN_CDEG:
-                raise ValueError(f'--place-z-cdeg 超出电控固件允许范围 [{ARM_Z_MIN_CDEG}, 0)，当前 {self.place_z_cdeg}')
-            if self.reload_z_cdeg >= 0 or self.reload_z_cdeg < ARM_Z_MIN_CDEG:
-                raise ValueError(f'--reload-z-cdeg 超出电控固件允许范围 [{ARM_Z_MIN_CDEG}, 0)，当前 {self.reload_z_cdeg}')
+            validate_tray_z_cdeg('--place-z-cdeg', self.place_z_cdeg)
+            validate_tray_z_cdeg('--reload-z-cdeg', self.reload_z_cdeg)
 
     def envelope(self, a):
         if self.follow_controller:
