@@ -224,12 +224,14 @@ def extract_training_samples(captures, *, jacobian=None, max_spread_px=2.5, incl
     return samples
 
 
-def _solve_similarity(samples, r0_mm, y_lat_mm):
+def _solve_similarity(samples, r0_mm, y_lat_mm, *, camera_matrix=None, dist_coeffs=None):
     count = len(samples)
     design = np.zeros((2 * count, 4), dtype=float)
     rhs = np.zeros(2 * count, dtype=float)
     for idx, sample in enumerate(samples):
-        u, v = sample['pixel']
+        u, v = float(sample['pixel'][0]), float(sample['pixel'][1])
+        if camera_matrix is not None and dist_coeffs is not None:
+            u, v = _undistort_with_intrinsics(u, v, camera_matrix, dist_coeffs)
         wx, wy = forward_kinematics(sample['yaw_deg'], sample['reach_mm'], r0_mm, y_lat_mm)
         design[2 * idx] = [u, -v, 1.0, 0.0]
         rhs[2 * idx] = wx
@@ -240,12 +242,14 @@ def _solve_similarity(samples, r0_mm, y_lat_mm):
     return weights, float(np.dot(residual, residual))
 
 
-def _solve_affine(samples, r0_mm, y_lat_mm):
+def _solve_affine(samples, r0_mm, y_lat_mm, *, camera_matrix=None, dist_coeffs=None):
     count = len(samples)
     design = np.zeros((count, 3), dtype=float)
     rhs = np.zeros((count, 2), dtype=float)
     for idx, sample in enumerate(samples):
-        u, v = sample['pixel']
+        u, v = float(sample['pixel'][0]), float(sample['pixel'][1])
+        if camera_matrix is not None and dist_coeffs is not None:
+            u, v = _undistort_with_intrinsics(u, v, camera_matrix, dist_coeffs)
         wx, wy = forward_kinematics(sample['yaw_deg'], sample['reach_mm'], r0_mm, y_lat_mm)
         design[idx] = [u, v, 1.0]
         rhs[idx] = [wx, wy]
@@ -254,32 +258,118 @@ def _solve_affine(samples, r0_mm, y_lat_mm):
     return matrix, float(np.sum(residual * residual))
 
 
+def _undistort_with_intrinsics(u, v, camera_matrix, dist_coeffs):
+    import cv2
+    pt = np.array([[[float(u), float(v)]]], dtype=np.float64)
+    out = cv2.undistortPoints(pt, camera_matrix, dist_coeffs, P=camera_matrix)
+    return float(out[0, 0, 0]), float(out[0, 0, 1])
+
+
+def _solve_homography(samples, r0_mm, y_lat_mm, *, camera_matrix=None, dist_coeffs=None):
+    import cv2
+    src = []
+    dst = []
+    for sample in samples:
+        u, v = float(sample['pixel'][0]), float(sample['pixel'][1])
+        if camera_matrix is not None and dist_coeffs is not None:
+            u, v = _undistort_with_intrinsics(u, v, camera_matrix, dist_coeffs)
+        wx, wy = forward_kinematics(sample['yaw_deg'], sample['reach_mm'], r0_mm, y_lat_mm)
+        src.append([u, v])
+        dst.append([wx, wy])
+    src_arr = np.asarray(src, dtype=np.float64)
+    dst_arr = np.asarray(dst, dtype=np.float64)
+    H, _ = cv2.findHomography(src_arr, dst_arr, method=0)
+    if H is None or H.shape != (3, 3) or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
+        return None, float('inf')
+    H = H / H[2, 2]
+    proj = np.c_[src_arr, np.ones(len(src_arr))] @ H.T
+    if np.any(np.abs(proj[:, 2]) < 1e-8):
+        return None, float('inf')
+    pred = proj[:, :2] / proj[:, 2:3]
+    diff = pred - dst_arr
+    return H, float(np.sum(diff * diff))
+
+
 class OriginPlacementModel:
-    """Kinematic similarity/affine model mapping origin Z=0 ring pixels directly to 142 mm placement pose."""
+    """Kinematic similarity/affine/homography model mapping origin Z=0 ring pixels directly to 142 mm placement pose."""
 
     model_type = 'kinematic_similarity'
-    SUPPORTED_TYPES = ('kinematic_similarity', 'kinematic_affine')
+    SUPPORTED_TYPES = ('kinematic_similarity', 'kinematic_affine', 'kinematic_homography')
 
-    def __init__(self, *, r0_mm, y_lat_mm, tx_mm, ty_mm,
+    def __init__(self, *, r0_mm, y_lat_mm, tx_mm=0.0, ty_mm=0.0,
                  sim_a=None, sim_b=None,
                  aff_xu=None, aff_xv=None, aff_yu=None, aff_yv=None,
+                 homography=None,
                  radial_k1=0.0,
+                 camera_matrix=None, dist_coeffs=None,
                  model_type=None,
                  camera_source=None, resolution=None, camera_flip=0, camera_undistort=False,
                  photo_z_cdeg=0, place_z_cdeg=DEFAULT_PLACE_Z_CDEG,
                  reference_pixel=None, metadata=None):
         self.r0_mm = float(r0_mm)
         self.y_lat_mm = float(y_lat_mm)
-        self.tx_mm = float(tx_mm)
-        self.ty_mm = float(ty_mm)
         self.radial_k1 = float(radial_k1)
+        self.camera_source = camera_source
+        self.resolution = None if resolution is None else [int(resolution[0]), int(resolution[1])]
+        self.camera_flip = int(camera_flip)
+        self.camera_undistort = bool(camera_undistort)
+        self.photo_z_cdeg = int(photo_z_cdeg)
+        self.place_z_cdeg = int(place_z_cdeg)
+        self.reference_pixel = list(REFERENCE_PIXEL if reference_pixel is None else reference_pixel)
+        self.metadata = dict(metadata or {})
+
+        if (camera_matrix is None) != (dist_coeffs is None):
+            raise ValueError('camera_matrix 与 dist_coeffs 必须同时提供')
+        if camera_matrix is not None:
+            K = np.asarray(camera_matrix, dtype=np.float64)
+            D = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+            if K.shape != (3, 3) or not np.isfinite(K).all() or K[0, 0] <= 0 or K[1, 1] <= 0:
+                raise ValueError('camera_matrix 须为有效的 3x3 相机内参矩阵')
+            if D.size < 4 or not np.isfinite(D).all():
+                raise ValueError('dist_coeffs 须包含至少 4 个有效畸变系数')
+            self.camera_matrix = K
+            self.dist_coeffs = D
+        else:
+            self.camera_matrix = None
+            self.dist_coeffs = None
+
         has_affine = all(v is not None for v in (aff_xu, aff_xv, aff_yu, aff_yv))
         if model_type is None:
-            model_type = 'kinematic_affine' if has_affine else 'kinematic_similarity'
+            if homography is not None:
+                model_type = 'kinematic_homography'
+            elif has_affine:
+                model_type = 'kinematic_affine'
+            else:
+                model_type = 'kinematic_similarity'
         if model_type not in self.SUPPORTED_TYPES:
             raise ValueError(f'不支持的原点预测模型类型: {model_type}')
         self.model_type = model_type
-        if self.model_type == 'kinematic_affine':
+        self.homography = None
+
+        if self.model_type == 'kinematic_homography':
+            if homography is None:
+                raise ValueError('kinematic_homography 模型缺少 3x3 homography 矩阵')
+            H = np.asarray(homography, dtype=np.float64)
+            if H.shape != (3, 3) or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
+                raise ValueError('homography 须为有效的 3x3 透视变换矩阵')
+            self.homography = H / H[2, 2]
+            cx = float(self.resolution[0]) * 0.5 if self.resolution else 640.0
+            cy = float(self.resolution[1]) * 0.5 if self.resolution else 360.0
+            p0 = self.homography @ np.array([cx, cy, 1.0])
+            pu = self.homography @ np.array([cx + 1.0, cy, 1.0])
+            pv = self.homography @ np.array([cx, cy + 1.0, 1.0])
+            if min(abs(p0[2]), abs(pu[2]), abs(pv[2])) < 1e-8:
+                raise ValueError('homography 在图像中心处奇异')
+            w0 = p0[:2] / p0[2]
+            du_w = pu[:2] / pu[2] - w0
+            dv_w = pv[:2] / pv[2] - w0
+            self.aff_xu, self.aff_yu = float(du_w[0]), float(du_w[1])
+            self.aff_xv, self.aff_yv = float(dv_w[0]), float(dv_w[1])
+            self.sim_a = 0.5 * (self.aff_xu + self.aff_yv)
+            self.sim_b = 0.5 * (self.aff_yu - self.aff_xv)
+            self.tx_mm = float(self.homography[0, 2]) if tx_mm == 0.0 else float(tx_mm)
+            self.ty_mm = float(self.homography[1, 2]) if ty_mm == 0.0 else float(ty_mm)
+        elif self.model_type == 'kinematic_affine':
             if not has_affine:
                 raise ValueError('kinematic_affine 模型缺少 aff_xu/aff_xv/aff_yu/aff_yv 参数')
             self.aff_xu = float(aff_xu)
@@ -288,6 +378,8 @@ class OriginPlacementModel:
             self.aff_yv = float(aff_yv)
             self.sim_a = 0.5 * (self.aff_xu + self.aff_yv)
             self.sim_b = 0.5 * (self.aff_yu - self.aff_xv)
+            self.tx_mm = float(tx_mm)
+            self.ty_mm = float(ty_mm)
         else:
             if sim_a is None or sim_b is None:
                 raise ValueError('kinematic_similarity 模型缺少 sim_a/sim_b 参数')
@@ -297,6 +389,8 @@ class OriginPlacementModel:
             self.aff_xv = -self.sim_b
             self.aff_yu = self.sim_b
             self.aff_yv = self.sim_a
+            self.tx_mm = float(tx_mm)
+            self.ty_mm = float(ty_mm)
         params = (self.r0_mm, self.y_lat_mm, self.aff_xu, self.aff_xv, self.aff_yu, self.aff_yv,
                   self.tx_mm, self.ty_mm, self.radial_k1)
         if not all(math.isfinite(v) for v in params):
@@ -309,24 +403,18 @@ class OriginPlacementModel:
         scale_v = math.hypot(self.aff_xv, self.aff_yv)
         if not (0.05 <= scale_u <= 2.0 and 0.05 <= scale_v <= 2.0):
             raise ValueError(f'原点预测模型像素比例异常 (scale_u={scale_u:.4f}, scale_v={scale_v:.4f})')
-        self.camera_source = camera_source
-        self.resolution = None if resolution is None else [int(resolution[0]), int(resolution[1])]
-        self.camera_flip = int(camera_flip)
-        self.camera_undistort = bool(camera_undistort)
-        self.photo_z_cdeg = int(photo_z_cdeg)
-        self.place_z_cdeg = int(place_z_cdeg)
-        self.reference_pixel = list(REFERENCE_PIXEL if reference_pixel is None else reference_pixel)
-        self.metadata = dict(metadata or {})
 
     @classmethod
-    def fit(cls, samples, *, floor_config=None, metadata=None):
+    def fit(cls, samples, *, floor_config=None, camera_matrix=None, dist_coeffs=None, metadata=None):
         if len(samples) < 4:
             raise ValueError(f'至少需要 4 个打标样本以拟合原点预测模型，当前 {len(samples)}')
+        K = None if camera_matrix is None else np.asarray(camera_matrix, dtype=np.float64)
+        D = None if dist_coeffs is None else np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
         # Pure-numpy coarse-to-fine grid search over (r0_mm, y_lat_mm) with closed-form similarity solve.
         best_r0, best_ylat, best_loss = 255.0, -10.0, float('inf')
         for r0 in np.linspace(200.0, 310.0, 23):
             for y_lat in np.linspace(-35.0, 35.0, 15):
-                _, loss = _solve_similarity(samples, float(r0), float(y_lat))
+                _, loss = _solve_similarity(samples, float(r0), float(y_lat), camera_matrix=K, dist_coeffs=D)
                 if loss < best_loss:
                     best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
         step_r0, step_ylat = 5.0, 5.0
@@ -335,12 +423,12 @@ class OriginPlacementModel:
             yl_grid = np.linspace(max(-40.0, best_ylat - 2 * step_ylat), min(40.0, best_ylat + 2 * step_ylat), 9)
             for r0 in r0_grid:
                 for y_lat in yl_grid:
-                    _, loss = _solve_similarity(samples, float(r0), float(y_lat))
+                    _, loss = _solve_similarity(samples, float(r0), float(y_lat), camera_matrix=K, dist_coeffs=D)
                     if loss < best_loss:
                         best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
             step_r0 *= 0.35
             step_ylat *= 0.35
-        weights, _ = _solve_similarity(samples, best_r0, best_ylat)
+        weights, _ = _solve_similarity(samples, best_r0, best_ylat, camera_matrix=K, dist_coeffs=D)
         floor_cfg = floor_config or {}
         return cls(
             model_type='kinematic_similarity',
@@ -350,6 +438,8 @@ class OriginPlacementModel:
             sim_b=float(weights[1]),
             tx_mm=float(weights[2]),
             ty_mm=float(weights[3]),
+            camera_matrix=K,
+            dist_coeffs=D,
             camera_source=floor_cfg.get('camera_source'),
             resolution=floor_cfg.get('resolution'),
             camera_flip=floor_cfg.get('camera_flip', 0),
@@ -361,13 +451,15 @@ class OriginPlacementModel:
         )
 
     @classmethod
-    def fit_affine(cls, samples, *, floor_config=None, metadata=None):
+    def fit_affine(cls, samples, *, floor_config=None, camera_matrix=None, dist_coeffs=None, metadata=None):
         if len(samples) < 6:
             raise ValueError(f'至少需要 6 个样本以拟合仿射原点预测模型，当前 {len(samples)}')
+        K = None if camera_matrix is None else np.asarray(camera_matrix, dtype=np.float64)
+        D = None if dist_coeffs is None else np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
         best_r0, best_ylat, best_loss = 255.0, -15.0, float('inf')
         for r0 in np.linspace(220.0, 300.0, 17):
             for y_lat in np.linspace(-35.0, 20.0, 12):
-                _, loss = _solve_affine(samples, float(r0), float(y_lat))
+                _, loss = _solve_affine(samples, float(r0), float(y_lat), camera_matrix=K, dist_coeffs=D)
                 if loss < best_loss:
                     best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
         step_r0, step_ylat = 4.0, 4.0
@@ -376,12 +468,12 @@ class OriginPlacementModel:
             yl_grid = np.linspace(max(-40.0, best_ylat - 2 * step_ylat), min(25.0, best_ylat + 2 * step_ylat), 9)
             for r0 in r0_grid:
                 for y_lat in yl_grid:
-                    _, loss = _solve_affine(samples, float(r0), float(y_lat))
+                    _, loss = _solve_affine(samples, float(r0), float(y_lat), camera_matrix=K, dist_coeffs=D)
                     if loss < best_loss:
                         best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
             step_r0 *= 0.35
             step_ylat *= 0.35
-        matrix, _ = _solve_affine(samples, best_r0, best_ylat)
+        matrix, _ = _solve_affine(samples, best_r0, best_ylat, camera_matrix=K, dist_coeffs=D)
         floor_cfg = floor_config or {}
         return cls(
             model_type='kinematic_affine',
@@ -393,6 +485,8 @@ class OriginPlacementModel:
             aff_yv=float(matrix[1, 1]),
             tx_mm=float(matrix[2, 0]),
             ty_mm=float(matrix[2, 1]),
+            camera_matrix=K,
+            dist_coeffs=D,
             camera_source=floor_cfg.get('camera_source'),
             resolution=floor_cfg.get('resolution'),
             camera_flip=floor_cfg.get('camera_flip', 0),
@@ -413,7 +507,58 @@ class OriginPlacementModel:
         if self.photo_z_cdeg != 0:
             raise ValueError('原点预测模型要求拍照高度 photo_z_cdeg=0')
 
+    @classmethod
+    def fit_homography(cls, samples, *, floor_config=None, camera_matrix=None, dist_coeffs=None,
+                       r0_mm=None, y_lat_mm=None, metadata=None):
+        min_samples = 4 if (r0_mm is not None and y_lat_mm is not None) else 6
+        if len(samples) < min_samples:
+            raise ValueError(f'至少需要 {min_samples} 个样本以拟合单应性原点预测模型，当前 {len(samples)}')
+        K = None if camera_matrix is None else np.asarray(camera_matrix, dtype=np.float64)
+        D = None if dist_coeffs is None else np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+        if r0_mm is not None and y_lat_mm is not None:
+            best_r0, best_ylat = float(r0_mm), float(y_lat_mm)
+        else:
+            best_r0, best_ylat, best_loss = 240.0, 0.0, float('inf')
+            for r0 in np.linspace(220.0, 300.0, 17):
+                for y_lat in np.linspace(-35.0, 20.0, 12):
+                    _, loss = _solve_homography(samples, float(r0), float(y_lat), camera_matrix=K, dist_coeffs=D)
+                    if loss < best_loss:
+                        best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
+            step_r0, step_ylat = 4.0, 4.0
+            for _ in range(5):
+                r0_grid = np.linspace(max(200.0, best_r0 - 2 * step_r0), min(320.0, best_r0 + 2 * step_r0), 9)
+                yl_grid = np.linspace(max(-40.0, best_ylat - 2 * step_ylat), min(25.0, best_ylat + 2 * step_ylat), 9)
+                for r0 in r0_grid:
+                    for y_lat in yl_grid:
+                        _, loss = _solve_homography(samples, float(r0), float(y_lat), camera_matrix=K, dist_coeffs=D)
+                        if loss < best_loss:
+                            best_r0, best_ylat, best_loss = float(r0), float(y_lat), loss
+                step_r0 *= 0.35
+                step_ylat *= 0.35
+        H, loss = _solve_homography(samples, best_r0, best_ylat, camera_matrix=K, dist_coeffs=D)
+        if H is None or not math.isfinite(loss):
+            raise ValueError('无法拟合有效的单应性矩阵，请检查样本是否共线')
+        floor_cfg = floor_config or {}
+        return cls(
+            model_type='kinematic_homography',
+            r0_mm=best_r0,
+            y_lat_mm=best_ylat,
+            homography=H,
+            camera_matrix=K,
+            dist_coeffs=D,
+            camera_source=floor_cfg.get('camera_source'),
+            resolution=floor_cfg.get('resolution'),
+            camera_flip=floor_cfg.get('camera_flip', 0),
+            camera_undistort=floor_cfg.get('camera_undistort', False),
+            photo_z_cdeg=floor_cfg.get('photo_z_cdeg', 0),
+            place_z_cdeg=DEFAULT_PLACE_Z_CDEG,
+            reference_pixel=REFERENCE_PIXEL,
+            metadata=metadata,
+        )
+
     def _undistort_pixel(self, u, v):
+        if self.camera_matrix is not None and self.dist_coeffs is not None:
+            return _undistort_with_intrinsics(u, v, self.camera_matrix, self.dist_coeffs)
         if self.radial_k1 == 0.0:
             return u, v
         cx = float(self.resolution[0]) * 0.5 if self.resolution else 640.0
@@ -426,8 +571,15 @@ class OriginPlacementModel:
 
     def predict_world(self, pixel, horizontal_cdeg=(0, 0)):
         u, v = self._undistort_pixel(float(pixel[0]), float(pixel[1]))
-        wx_local = self.aff_xu * u + self.aff_xv * v + self.tx_mm
-        wy_local = self.aff_yu * u + self.aff_yv * v + self.ty_mm
+        if self.model_type == 'kinematic_homography':
+            proj = self.homography @ np.array([u, v, 1.0], dtype=np.float64)
+            if not np.isfinite(proj).all() or abs(proj[2]) < 1e-8:
+                raise ValueError('单应性映射在此像素点奇异')
+            wx_local = float(proj[0] / proj[2])
+            wy_local = float(proj[1] / proj[2])
+        else:
+            wx_local = self.aff_xu * u + self.aff_xv * v + self.tx_mm
+            wy_local = self.aff_yu * u + self.aff_yv * v + self.ty_mm
         yaw0_rad = math.radians(float(horizontal_cdeg[0]) / 300.0)
         reach0_mm = float(horizontal_cdeg[1]) * REACH_MM_PER_CDEG
         rx = wx_local + reach0_mm
@@ -486,8 +638,13 @@ class OriginPlacementModel:
                 aff_yu=self.aff_yu,
                 aff_yv=self.aff_yv,
             )
+        elif self.model_type == 'kinematic_homography':
+            payload['homography'] = self.homography.tolist()
         if self.radial_k1 != 0.0:
             payload['radial_k1'] = self.radial_k1
+        if self.camera_matrix is not None and self.dist_coeffs is not None:
+            payload['camera_matrix'] = self.camera_matrix.tolist()
+            payload['dist_coeffs'] = self.dist_coeffs.tolist()
         return payload
 
     @classmethod
@@ -505,9 +662,12 @@ class OriginPlacementModel:
             aff_xv=data.get('aff_xv'),
             aff_yu=data.get('aff_yu'),
             aff_yv=data.get('aff_yv'),
+            homography=data.get('homography'),
             radial_k1=data.get('radial_k1', 0.0),
-            tx_mm=data['tx_mm'],
-            ty_mm=data['ty_mm'],
+            camera_matrix=data.get('camera_matrix'),
+            dist_coeffs=data.get('dist_coeffs'),
+            tx_mm=data.get('tx_mm', 0.0),
+            ty_mm=data.get('ty_mm', 0.0),
             camera_source=data.get('camera_source'),
             resolution=data.get('resolution'),
             camera_flip=data.get('camera_flip', 0),

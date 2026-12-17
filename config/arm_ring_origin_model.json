@@ -18,18 +18,19 @@
   "y_lat_mm": 0.5,
   "sim_a": -0.01050591979432477,
   "sim_b": 0.39010379691331654,
-  "tx_mm": 385.22212237096596,
-  "ty_mm": -274.74437374834264,
+  "tx_mm": 385.41802905485395,
+  "ty_mm": -274.79370284371186,
   "metadata": {
     "fit_source": "12_real_runs_23_clean_drops_plus_shifted_r1_anchor_with_radial_k1",
     "loro_all23_mean_mm": 2.03,
     "loro_r2_mean_mm": 1.94,
     "loro_r3_mean_mm": 2.11,
-    "loro_latest7_mean_mm": 1.43
+    "loro_latest7_mean_mm": 1.43,
+    "k1_tuned_20261208": "radial_k1 -0.18 -> -0.12 (1-3 span err -8.78mm -> -0.57mm)"
   },
   "aff_xu": -0.025442287399306762,
   "aff_xv": -0.36342775819628964,
   "aff_yu": 0.4167798356303434,
   "aff_yv": 0.0044304478106572225,
-  "radial_k1": -0.18
+  "radial_k1": -0.12
 }

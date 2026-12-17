@@ -225,11 +225,13 @@ class StackObserver:
         self.last_frame = None
         self.last_candidate = None
 
-    def observe_color(self, color_id, *, floor, timeout=15.0, health=None):
-        deadline = self.clock() + timeout
+    def observe_color(self, color_id, *, floor, timeout=15.0, health=None, allow_centroid_after_s=3.0):
+        started = self.clock()
+        deadline = started + timeout
         samples = []
         last_seq = None
         last_count = 0
+        last_method = None
         while self.clock() < deadline:
             if health is not None:
                 health()
@@ -245,7 +247,12 @@ class StackObserver:
                 self.sleep(self.poll_sleep)
                 continue
             cand = candidates[0]
-            if cand.method != 'floor_base_arc':
+            last_method = cand.method
+            allow_fallback = (
+                allow_centroid_after_s is not None
+                and (self.clock() - started) >= float(allow_centroid_after_s)
+            )
+            if cand.method != 'floor_base_arc' and not allow_fallback:
                 samples.clear()
                 self.sleep(self.poll_sleep)
                 continue
@@ -268,15 +275,77 @@ class StackObserver:
             self.sleep(self.poll_sleep)
         cname = COLORS.get(color_id, str(color_id))
         raise TimeoutError(
-            f'未能在时限内稳定识别到唯一 {color_id}({cname}) 色底层物料（最近帧检测到 {last_count} 个候选）')
+            f'未能在时限内稳定识别到唯一 {color_id}({cname}) 色底层物料（最近帧检测到 {last_count} 个候选，method={last_method}）')
+
+    def observe_colors_batch(self, color_order, *, floor, timeout=15.0, health=None, allow_centroid_after_s=3.0):
+        """在原点无遮挡状态下，用同一批相机帧一次性多帧确认所有目标颜色的底层物料圆心。"""
+        order = [int(c) for c in color_order]
+        started = self.clock()
+        deadline = started + timeout
+        samples_by_color = {cid: [] for cid in order}
+        confirmed = {}
+        last_seq = None
+        last_counts = {cid: 0 for cid in order}
+        last_methods = {cid: None for cid in order}
+        while self.clock() < deadline:
+            if health is not None:
+                health()
+            captured = self.source.latest()
+            if captured is None or captured[0] == last_seq or captured[1] < floor:
+                self.sleep(self.poll_sleep)
+                continue
+            last_seq, acquired, frame = captured
+            allow_fallback = (
+                allow_centroid_after_s is not None
+                and (self.clock() - started) >= float(allow_centroid_after_s)
+            )
+            for cid in order:
+                if cid in confirmed:
+                    continue
+                candidates = self.detector.detect(frame, requested_color=cid)
+                last_counts[cid] = len(candidates)
+                if len(candidates) != 1:
+                    samples_by_color[cid].clear()
+                    continue
+                cand = candidates[0]
+                last_methods[cid] = cand.method
+                if cand.method != 'floor_base_arc' and not allow_fallback:
+                    samples_by_color[cid].clear()
+                    continue
+                buf = samples_by_color[cid]
+                buf.append((acquired, np.array([cand.center_x, cand.center_y], dtype=float), cand))
+                if len(buf) > self.confirm_frames:
+                    buf.pop(0)
+                if len(buf) == self.confirm_frames:
+                    span = buf[-1][0] - buf[0][0]
+                    pts = np.asarray([s[1] for s in buf], dtype=float)
+                    mean_pt = pts.mean(axis=0)
+                    jitter = float(np.max(np.linalg.norm(pts - mean_pt, axis=1)))
+                    if span >= self.confirm_span_s and jitter <= 4.0:
+                        confirmed[cid] = (mean_pt, cand, jitter)
+                        self.frames = len(buf)
+                        self.span_s = span
+                        self.jitter_px = jitter
+                        self.acquired_at = buf[-1][0]
+                        self.last_frame = frame.copy()
+                        self.last_candidate = cand
+            if len(confirmed) == len(order):
+                return confirmed
+            self.sleep(self.poll_sleep)
+        missing = [
+            f'{cid}({COLORS.get(cid, str(cid))}):count={last_counts[cid]},method={last_methods[cid]}'
+            for cid in order if cid not in confirmed
+        ]
+        raise TimeoutError('未能在时限内一次性稳定识别全部底层物料：' + '; '.join(missing))
 
 
 class StackTrial(RingTrial):
-    """暂存区第二轮同色码垛流程：逐色原点识别底层底座 -> 复用原点模型 -> work_id=104(独立)/107(整车) 依次码垛。"""
+    """暂存区第二轮同色码垛流程：逐色/批量原点识别底层底座 -> 复用原点模型 -> work_id=104(独立)/107(整车) 依次码垛。"""
 
     def __init__(self, client, output, calibration, stack_observer, origin_model, *,
                  work_id=104, assume_origin=True, place_z_cdeg=DEFAULT_STACK_Z_CDEG,
                  radial_offset_mm=0.0, tangent_offset_mm=0.0, yaw_offset_deg=0.0,
+                 batch_observe_all=False, allow_centroid_after_s=3.0,
                  save_snapshot=None, **timing):
         super().__init__(
             client, output, calibration, None,
@@ -292,6 +361,10 @@ class StackTrial(RingTrial):
             raise ValueError(f'暂存区码垛 work_id 须为 104 或 107，当前 {work_id}')
         self.work_id = int(work_id)
         self.stack_observer = stack_observer
+        self.batch_observe_all = bool(batch_observe_all)
+        self.allow_centroid_after_s = (
+            None if allow_centroid_after_s is None else float(allow_centroid_after_s)
+        )
 
     def _save_stack_csv(self, records):
         path = self.output / 'stack_coordinates.csv'
@@ -478,25 +551,59 @@ class StackTrial(RingTrial):
 
         csv_rows = []
         try:
-            for idx, color_id in enumerate(color_order):
-                slot = idx + 1
-                floor = self.clock() + (0.15 if idx > 0 else 0.0)
-                px, cand = self.stack_observer.observe_color(
-                    color_id, floor=floor, health=self.checked_arm,
+            batch_cache = None
+            if self.batch_observe_all:
+                batch_found = self.stack_observer.observe_colors_batch(
+                    color_order,
+                    floor=self.clock(),
+                    health=self.checked_arm,
+                    allow_centroid_after_s=self.allow_centroid_after_s,
                 )
                 obs_pose = self.checked_arm()
-                w, target = _predict_at_pose(px, obs_pose)
-                self.record('stack_target_confirmed', slot=slot, color_id=color_id,
-                            color_name=COLORS[color_id], work_id=work_id,
-                            pose_cdeg=[obs_pose['z_cdeg'], obs_pose['yaw_cdeg'], obs_pose['reach_cdeg']],
-                            base_px=[round(float(px[0]), 2), round(float(px[1]), 2)],
-                            base_radius_px=round(cand.base_radius_px, 2),
-                            fit_residual_px=round(cand.fit_residual_px, 2),
-                            world_mm=[round(float(w[0]), 2), round(float(w[1]), 2)],
-                            target_cdeg=target, place_z_cdeg=self.place_z_cdeg,
-                            jitter_px=round(self.stack_observer.jitter_px, 2))
-                if self.save_snapshot is not None and self.stack_observer.last_frame is not None:
-                    self.save_snapshot(slot, color_id, px, cand, target, self.stack_observer.last_frame)
+                batch_cache = {}
+                for idx, color_id in enumerate(color_order):
+                    slot = idx + 1
+                    px, cand, jitter_px = batch_found[color_id]
+                    w, target = _predict_at_pose(px, obs_pose)
+                    batch_cache[color_id] = (px, cand, w, target, obs_pose, jitter_px)
+                    self.record('stack_target_confirmed', slot=slot, color_id=color_id,
+                                color_name=COLORS[color_id], work_id=work_id,
+                                batch_observed=True,
+                                pose_cdeg=[obs_pose['z_cdeg'], obs_pose['yaw_cdeg'], obs_pose['reach_cdeg']],
+                                base_px=[round(float(px[0]), 2), round(float(px[1]), 2)],
+                                base_radius_px=round(cand.base_radius_px, 2),
+                                fit_residual_px=round(cand.fit_residual_px, 2),
+                                world_mm=[round(float(w[0]), 2), round(float(w[1]), 2)],
+                                target_cdeg=target, place_z_cdeg=self.place_z_cdeg,
+                                jitter_px=round(jitter_px, 2))
+                    if self.save_snapshot is not None and self.stack_observer.last_frame is not None:
+                        self.save_snapshot(slot, color_id, px, cand, target, self.stack_observer.last_frame)
+
+            for idx, color_id in enumerate(color_order):
+                slot = idx + 1
+                if batch_cache is not None:
+                    px, cand, w, target, obs_pose, _ = batch_cache[color_id]
+                    reobserved = False
+                else:
+                    floor = self.clock() + (0.15 if idx > 0 else 0.0)
+                    px, cand = self.stack_observer.observe_color(
+                        color_id, floor=floor, health=self.checked_arm,
+                        allow_centroid_after_s=self.allow_centroid_after_s,
+                    )
+                    obs_pose = self.checked_arm()
+                    w, target = _predict_at_pose(px, obs_pose)
+                    reobserved = (idx > 0)
+                    self.record('stack_target_confirmed', slot=slot, color_id=color_id,
+                                color_name=COLORS[color_id], work_id=work_id,
+                                pose_cdeg=[obs_pose['z_cdeg'], obs_pose['yaw_cdeg'], obs_pose['reach_cdeg']],
+                                base_px=[round(float(px[0]), 2), round(float(px[1]), 2)],
+                                base_radius_px=round(cand.base_radius_px, 2),
+                                fit_residual_px=round(cand.fit_residual_px, 2),
+                                world_mm=[round(float(w[0]), 2), round(float(w[1]), 2)],
+                                target_cdeg=target, place_z_cdeg=self.place_z_cdeg,
+                                jitter_px=round(self.stack_observer.jitter_px, 2))
+                    if self.save_snapshot is not None and self.stack_observer.last_frame is not None:
+                        self.save_snapshot(slot, color_id, px, cand, target, self.stack_observer.last_frame)
                 csv_rows.append(dict(
                     slot=slot, color_id=color_id, color_name=COLORS[color_id],
                     obs_z_cdeg=obs_pose['z_cdeg'], obs_yaw_cdeg=obs_pose['yaw_cdeg'],
@@ -519,7 +626,7 @@ class StackTrial(RingTrial):
                     base_px=[float(px[0]), float(px[1])],
                     place_target_cdeg=[self.place_z_cdeg, target[1], target[2]],
                     placed_tray_count=tray_count,
-                    reobserved_before_place=(idx > 0),
+                    reobserved_before_place=reobserved,
                     physical_place_completed=True,
                 ))
         finally:

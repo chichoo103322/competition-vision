@@ -45,25 +45,32 @@ def _derive_url(state_url, path):
 class _HttpFrameSource:
     """从 material-vision.service 的 /frame.jpg 拉取实时画面供 StackObserver 使用，避免抢占相机设备。"""
 
-    def __init__(self, frame_url, *, fetch_jpeg=None, clock=time.monotonic):
+    def __init__(self, frame_url, *, fetch_jpeg=None, target_size=None, clock=time.monotonic):
         self.frame_url = frame_url
         self._fetch_jpeg = fetch_jpeg
+        self.target_size = None if target_size is None else (int(target_size[0]), int(target_size[1]))
         self.clock = clock
         self._seq = 0
 
     def latest(self):
         if self._fetch_jpeg is not None:
-            return self._fetch_jpeg()
-        with urlopen(self.frame_url, timeout=2.0) as reply:
-            frame_id = int(reply.headers.get('X-Frame-Id', '0'))
-            age_ms = float(reply.headers.get('X-Capture-Age-Ms', '0'))
-            data = reply.read()
-        img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if img is None or img.size == 0:
-            return None
-        seq = frame_id if frame_id > 0 else self._seq + 1
-        self._seq = seq
-        acquired = self.clock() - max(0.0, age_ms) / 1000.0
+            result = self._fetch_jpeg()
+            if result is None:
+                return None
+            seq, acquired, img = result
+        else:
+            with urlopen(self.frame_url, timeout=2.0) as reply:
+                frame_id = int(reply.headers.get('X-Frame-Id', '0'))
+                age_ms = float(reply.headers.get('X-Capture-Age-Ms', '0'))
+                data = reply.read()
+            img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                return None
+            seq = frame_id if frame_id > 0 else self._seq + 1
+            self._seq = seq
+            acquired = self.clock() - max(0.0, age_ms) / 1000.0
+        if self.target_size is not None and (img.shape[1], img.shape[0]) != self.target_size:
+            img = cv2.resize(img, self.target_size, interpolation=cv2.INTER_LINEAR)
         return seq, acquired, img
 
 
@@ -127,8 +134,8 @@ class FullCompetitionWork:
         self.direct_pick_after_align = bool(self.config.get('direct_pick_after_align', True))
         self.empty_claw_check = bool(self.config.get('empty_claw_check', True))
         self.mid_drop_check_mm = float(self.config.get('mid_drop_check_mm', 60.0))
-        self.grasp_check_radius_px = float(self.config.get('grasp_check_radius_px', 180.0))
-        self.grasp_check_min_area_px = int(self.config.get('grasp_check_min_area_px', 1500))
+        self.grasp_check_radius_px = float(self.config.get('grasp_check_radius_px', 340.0))
+        self.grasp_check_min_area_px = int(self.config.get('grasp_check_min_area_px', 1200))
         self.max_empty_claw_retries = int(self.config.get('max_empty_claw_retries', 3))
         self.align_pick_drop_cdeg = int(self.config.get('align_pick_drop_cdeg', DEFAULT_ALIGN_PICK_DROP_CDEG))
         self.material_tuning = TrialTuning(
@@ -143,19 +150,34 @@ class FullCompetitionWork:
         # 粗加工 103/106 & 首轮暂存 104 参数
         self.ring_place_z_cdeg = int(self.config.get('ring_place_z_cdeg', DEFAULT_PLACE_Z_CDEG))
         self.ring_reload_z_cdeg = int(self.config.get('ring_reload_z_cdeg', self.ring_place_z_cdeg))
+        self.ring_place_z_by_work = {
+            int(k): int(v) for k, v in (self.config.get('ring_place_z_by_work') or {}).items()
+        }
+        self.ring_reload_z_by_work = {
+            int(k): int(v) for k, v in (self.config.get('ring_reload_z_by_work') or {}).items()
+        }
         self.ring_radial_offset_mm = float(self.config.get('ring_radial_offset_mm', 0.0))
         self.ring_tangent_offset_mm = float(self.config.get('ring_tangent_offset_mm', 0.0))
         self.ring_yaw_offset_deg = float(self.config.get('ring_yaw_offset_deg', 0.0))
+        self.ring_batch_observe_all = bool(self.config.get('ring_batch_observe_all', False))
+        self.ring_max_jitter_px = float(self.config.get('ring_max_jitter_px', 3.0))
+        self.ring_layout_fallback_after_s = float(self.config.get('ring_layout_fallback_after_s', 0.6))
 
         # 第二轮暂存同色码垛 107 参数
         self.stack_place_z_cdeg = int(self.config.get('stack_place_z_cdeg', DEFAULT_STACK_Z_CDEG))
         # 在发车前校验全部工位，避免取完三件物料才发现放料或回抓高度无效。
         validate_tray_z_cdeg('ring_place_z_cdeg', self.ring_place_z_cdeg)
         validate_tray_z_cdeg('ring_reload_z_cdeg', self.ring_reload_z_cdeg)
+        for wid, z_val in self.ring_place_z_by_work.items():
+            validate_tray_z_cdeg(f'ring_place_z_by_work[{wid}]', z_val)
+        for wid, z_val in self.ring_reload_z_by_work.items():
+            validate_tray_z_cdeg(f'ring_reload_z_by_work[{wid}]', z_val)
         validate_tray_z_cdeg('stack_place_z_cdeg', self.stack_place_z_cdeg)
         self.stack_radial_offset_mm = float(self.config.get('stack_radial_offset_mm', 0.0))
         self.stack_tangent_offset_mm = float(self.config.get('stack_tangent_offset_mm', 0.0))
         self.stack_yaw_offset_deg = float(self.config.get('stack_yaw_offset_deg', 0.0))
+        self.stack_batch_observe_all = bool(self.config.get('stack_batch_observe_all', False))
+        self.stack_allow_centroid_after_s = float(self.config.get('stack_allow_centroid_after_s', 3.0))
 
     def _default_snapshot(self):
         with urlopen(self.vision_state_url, timeout=3.0) as reply:
@@ -298,6 +320,7 @@ class FullCompetitionWork:
                 confirm_frames=3,
                 confirm_span_s=0.08,
                 poll_sleep=0.02,
+                max_jitter_px=self.ring_max_jitter_px,
                 clock=self.clock,
                 sleep=self.sleep,
             )
@@ -308,12 +331,14 @@ class FullCompetitionWork:
                 observer,
                 lower=False,
                 real_tray=True,
-                place_z_cdeg=self.ring_place_z_cdeg,
-                reload_z_cdeg=self.ring_reload_z_cdeg,
+                place_z_cdeg=self.ring_place_z_by_work.get(work_id, self.ring_place_z_cdeg),
+                reload_z_cdeg=self.ring_reload_z_by_work.get(work_id, self.ring_reload_z_cdeg),
                 reload_after_place=reload_after,
                 radial_offset_mm=self.ring_radial_offset_mm,
                 tangent_offset_mm=self.ring_tangent_offset_mm,
                 yaw_offset_deg=self.ring_yaw_offset_deg,
+                batch_observe_all=self.ring_batch_observe_all,
+                layout_fallback_after_s=self.ring_layout_fallback_after_s,
                 origin_model=self.origin_model,
                 clock=self.clock,
                 sleep=self.sleep,
@@ -323,15 +348,17 @@ class FullCompetitionWork:
         elif work_id == 107:
             color_order = [int(c) for c in code.group3]
             frame_source = self._custom_stack_frame_source or _HttpFrameSource(
-                self.frame_jpg_url, clock=self.clock
+                self.frame_jpg_url,
+                target_size=(self.camera_config.width, self.camera_config.height),
+                clock=self.clock,
             )
             detector = StackBaseDetector(profile=self.hsv_profile)
             observer = StackObserver(
                 frame_source,
                 detector,
                 confirm_frames=3,
-                confirm_span_s=0.15,
-                poll_sleep=0.04,
+                confirm_span_s=0.08,
+                poll_sleep=0.02,
                 clock=self.clock,
                 sleep=self.sleep,
             )
@@ -347,6 +374,8 @@ class FullCompetitionWork:
                 radial_offset_mm=self.stack_radial_offset_mm,
                 tangent_offset_mm=self.stack_tangent_offset_mm,
                 yaw_offset_deg=self.stack_yaw_offset_deg,
+                batch_observe_all=self.stack_batch_observe_all,
+                allow_centroid_after_s=self.stack_allow_centroid_after_s,
                 clock=self.clock,
                 sleep=self.sleep,
                 require_standalone_mode=False,

@@ -30,6 +30,7 @@ VISUAL_STATIONS = {103: 'rough', 104: 'storage', 106: 'rough'}
 VISUAL_FINE_TUNE_WORKS = frozenset(VISUAL_STATIONS)
 STACK_VISUAL_STATIONS = {107: 'storage'}
 STACK_FINE_TUNE_WORKS = frozenset(STACK_VISUAL_STATIONS)
+TURNTABLE_COARSE_WORKS = frozenset({102, 105})
 HOME_FINE_TUNE_WORKS = frozenset({108})
 FINE_TUNE_PHASE = 7
 RING_LAYOUT_TOLERANCE_PX = 25.0
@@ -50,6 +51,19 @@ def _http_post_json(url, payload, timeout=1.5):
 def _derive_material_target_url(vision_state_url):
     parts = urlsplit(vision_state_url)
     return urlunsplit((parts.scheme, parts.netloc, '/material-target', '', ''))
+
+
+def _derive_frame_jpg_url(vision_state_url):
+    parts = urlsplit(vision_state_url)
+    return urlunsplit((parts.scheme, parts.netloc, '/frame.jpg', '', ''))
+
+
+def _http_get_bgr(url, timeout=1.5):
+    import cv2
+    with urlopen(url, timeout=timeout) as resp:
+        data = resp.read()
+    img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    return None if img is None or img.size == 0 else img
 
 
 def stack_target_colors_from_task(qr_result, *, route_id=None):
@@ -301,6 +315,7 @@ class ChassisFineTuner:
 
     def __init__(self, client, settings, *, start_zone=1,
                  fetch_vision=None, fetch_lidar=None, select_material_color=None,
+                 fetch_frame_bgr=None, turntable_detector=None,
                  origin_model=None, home_templates=None,
                  emit=lambda **_: None, clock=time.monotonic):
         self.client = client
@@ -312,14 +327,40 @@ class ChassisFineTuner:
         self.vision_url = self.settings.get('vision_state_url', 'http://127.0.0.1:8090/state')
         self.lidar_url = self.settings.get('lidar_state_url', 'http://127.0.0.1:8766/state')
         self.material_target_url = self.settings.get('material_target_url') or _derive_material_target_url(self.vision_url)
+        self.frame_jpg_url = self.settings.get('frame_jpg_url') or _derive_frame_jpg_url(self.vision_url)
         self.fetch_vision = fetch_vision or (lambda: _http_get_json(self.vision_url))
         self.fetch_lidar = fetch_lidar or (lambda: _http_get_json(self.lidar_url))
+        self.fetch_frame_bgr = fetch_frame_bgr or (lambda: _http_get_bgr(self.frame_jpg_url))
         self.select_material_color = select_material_color or (
             lambda color_id: _http_post_json(self.material_target_url, {'color_id': int(color_id)})
         )
 
         self.visual_works = set(self.settings.get('visual_works', sorted(VISUAL_FINE_TUNE_WORKS)))
         self.stack_visual_works = set(self.settings.get('stack_visual_works', sorted(STACK_FINE_TUNE_WORKS)))
+        self.turntable_coarse_enabled = bool(self.settings.get('turntable_coarse_enabled', False))
+        self.turntable_coarse_works = set(self.settings.get('turntable_coarse_works', sorted(TURNTABLE_COARSE_WORKS)))
+        self.turntable_coarse_tolerance_mm = float(self.settings.get('turntable_coarse_tolerance_mm', 45.0))
+        self.turntable_x_deadband_mm = float(self.settings.get('turntable_x_deadband_mm', 25.0))
+        self.turntable_y_tolerance_mm = float(self.settings.get('turntable_y_tolerance_mm', 30.0))
+        self.turntable_max_step_mm = float(self.settings.get('turntable_max_step_mm', 65.0))
+        self.turntable_blind_step_mm = float(self.settings.get('turntable_blind_step_mm', -50.0))
+        self.turntable_max_blind_steps = int(self.settings.get('turntable_max_blind_steps', 2))
+        self.turntable_observe_timeout_s = float(self.settings.get('turntable_observe_timeout_s', 0.5))
+        self.turntable_wait_still_timeout_s = float(self.settings.get('turntable_wait_still_timeout_s', 3.0))
+        self.turntable_confirm_frames = max(1, int(self.settings.get('turntable_confirm_frames', 3)))
+        self.turntable_confirm_span_s = float(self.settings.get('turntable_confirm_span_s', 0.14))
+        self.turntable_max_still_jitter_px = float(self.settings.get('turntable_max_still_jitter_px', 14.0))
+        self.turntable_bottom_band_px = float(self.settings.get('turntable_bottom_band_px', 80.0))
+        tt_ref_px = self.settings.get('turntable_reference_px')
+        self.turntable_reference_px = tuple(float(v) for v in (tt_ref_px or (648.0, 505.0)))
+        tt_res = self.settings.get('turntable_source_resolution')
+        self.turntable_source_resolution = tuple(int(v) for v in (tt_res or (1280, 720)))
+        tt_mat = self.settings.get('turntable_mapping_matrix')
+        tt_map_path = self.settings.get('turntable_mapping_path')
+        if tt_mat is None and tt_map_path and Path(tt_map_path).exists():
+            tt_mat = json.loads(Path(tt_map_path).read_text(encoding='utf-8')).get('matrix')
+        self.turntable_mapping_matrix = (np.asarray(tt_mat, dtype=float) if tt_mat is not None else None)
+        self._turntable_detector = turntable_detector
         self.home_works = set(self.settings.get('home_works', sorted(HOME_FINE_TUNE_WORKS)))
         self.reference_ring2_px = tuple(float(v) for v in self.settings.get('reference_ring2_px', (685.0, 560.0)))
         reference_path = self.settings.get('visual_reference_path')
@@ -334,6 +375,10 @@ class ChassisFineTuner:
         # Older commissioned station targets can coexist with a new per-station reference.
         self.legacy_visual_works = set(self.settings.get('legacy_visual_works', ()))
         self.visual_tolerance_mm = float(self.settings.get('visual_tolerance_mm', 3.5))
+        self.visual_yaw_enabled = bool(self.settings.get('visual_yaw_enabled', False))
+        self.visual_yaw_tolerance_deg = float(self.settings.get('visual_yaw_tolerance_deg', 0.5))
+        self.visual_max_yaw_deg = float(self.settings.get('visual_max_yaw_deg', 6.0))
+        self.visual_yaw_sign = float(self.settings.get('visual_yaw_sign', 1.0))
         self.visual_reset_odometry = self.settings.get('visual_reset_odometry', True)
         if type(self.visual_reset_odometry) is not bool:
             raise ValueError('visual_reset_odometry must be boolean')
@@ -392,6 +437,9 @@ class ChassisFineTuner:
     def handles(self, work_id):
         if (work_id in self.visual_works or work_id in self.stack_visual_works) and self.origin_model is not None:
             return True
+        if (self.turntable_coarse_enabled and work_id in self.turntable_coarse_works
+                and self.origin_model is not None):
+            return True
         if work_id in self.home_works and self.start_zone in self.home_templates:
             return True
         return False
@@ -402,6 +450,8 @@ class ChassisFineTuner:
             mode = 'visual_ring2'
         elif work_id in self.stack_visual_works:
             mode = 'visual_stack_material'
+        elif self.turntable_coarse_enabled and work_id in self.turntable_coarse_works:
+            mode = 'visual_turntable_coarse'
         else:
             mode = 'home_lidar_icp'
         now = self.clock()
@@ -409,6 +459,17 @@ class ChassisFineTuner:
             stack_target_colors_from_task(qr_result, route_id=status.get('route_id'))
             if mode == 'visual_stack_material' else None
         )
+        turntable_allowed_colors = None
+        if mode == 'visual_turntable_coarse' and isinstance(qr_result, dict) and qr_result.get('confirmed') is True:
+            if qr_result.get('route_id') in (None, status.get('route_id')):
+                raw_qr = qr_result.get('raw') or qr_result.get('text')
+                if isinstance(raw_qr, str) and raw_qr.strip():
+                    try:
+                        parsed = parse_competition_task(raw_qr)
+                        grp = parsed.group1 if work_id == 102 else parsed.group3
+                        turntable_allowed_colors = {int(c) for c in grp}
+                    except ValueError:
+                        pass
         self._active = dict(
             route_id=status['route_id'],
             point_index=status['point_index'],
@@ -424,6 +485,11 @@ class ChassisFineTuner:
             visual_samples=[],
             last_vision_seq=None,
             locked_ring_number=None,
+            turntable_blind_steps=0,
+            turntable_coarse_moved=False,
+            turntable_allowed_colors=turntable_allowed_colors,
+            turntable_samples=[],
+            turntable_last_seen_at=None,
             stack_candidates=stack_candidates,
             stack_candidate_idx=0,
             stack_color_selected=None,
@@ -480,11 +546,49 @@ class ChassisFineTuner:
             samples.clear()
         act['last_vision_seq'] = seq
         pixel, reference_px = sample
-        samples.append((float(stamp), pixel, source))
+        yaw_deg, yaw_pair = (
+            self._estimate_ring_line_yaw_deg(state, reference)
+            if self.visual_yaw_enabled else (None, None)
+        )
+        samples.append((float(stamp), pixel, source, yaw_deg))
         extra_meta = dict(ring_source=source, station=station)
         if reference_station is not None:
             extra_meta['reference_station'] = reference_station
+        if yaw_pair is not None:
+            extra_meta['yaw_pair'] = yaw_pair
         return self._confirm_visual_samples(samples, reference_px, extra_meta)
+
+    def _estimate_ring_line_yaw_deg(self, state, reference):
+        """利用当前帧中任意 2 个唯一编号圆环的连线方向，与基准方向对比估计车身航向偏角。"""
+        rings = (state or {}).get('rings') or []
+        numbered = {1: [], 2: [], 3: []}
+        for ring in rings:
+            cx, cy = ring.get('center_x'), ring.get('center_y')
+            if type(cx) not in (int, float) or type(cy) not in (int, float) or not (math.isfinite(cx) and math.isfinite(cy)):
+                continue
+            pid = ring.get('position_id')
+            if ring.get('position_status') == 'candidate' and type(pid) is int and pid in numbered:
+                numbered[pid].append((float(cx), float(cy)))
+        ref_rings = (reference or {}).get('rings_px') or {}
+        for a, b in ((1, 3), (1, 2), (2, 3)):
+            if len(numbered[a]) == 1 and len(numbered[b]) == 1:
+                v_obs = self._pixel_to_body_delta(numbered[b][0], numbered[a][0])
+                if math.hypot(*v_obs) < 50.0:
+                    continue
+                if str(a) in ref_rings and str(b) in ref_rings:
+                    v_ref = self._pixel_to_body_delta(ref_rings[str(b)], ref_rings[str(a)])
+                    if math.hypot(*v_ref) < 50.0:
+                        continue
+                else:
+                    # 无工位基准文件时，1→3 号环在车身正对工位时严格沿车体 -X 方向（已由 origin_model 消除相机安装偏角）
+                    v_ref = (-1.0, 0.0)
+                raw_yaw = _wrap_deg(
+                    math.degrees(math.atan2(v_obs[1], v_obs[0]) - math.atan2(v_ref[1], v_ref[0]))
+                ) * self.visual_yaw_sign
+                if abs(raw_yaw) > max(15.0, self.visual_max_yaw_deg * 2.5):
+                    return None, None
+                return raw_yaw, f'{a}-{b}'
+        return None, None
 
     def _pixel_to_body_delta(self, pixel_xy, reference_px):
         dw = self.origin_model.predict_world(pixel_xy) - self.origin_model.predict_world(reference_px)
@@ -497,6 +601,8 @@ class ChassisFineTuner:
         pts = np.asarray([s[1] for s in samples], dtype=float)
         span_s = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
         jitter_px = float(np.ptp(pts, axis=0).max()) if len(pts) > 1 else 0.0
+        yaw_vals = [float(s[3]) for s in samples if len(s) > 3 and s[3] is not None]
+        dyaw_deg = float(np.median(yaw_vals)) if (self.visual_yaw_enabled and yaw_vals) else 0.0
 
         if len(samples) < self.visual_confirm_frames:
             if (self.visual_coarse_confirm_frames < self.visual_confirm_frames
@@ -514,7 +620,9 @@ class ChassisFineTuner:
                         confirm_mode='coarse',
                         jitter_px=round(jitter_px, 2),
                     )
-                    return (dx_mm, dy_mm, 0.0), meta
+                    if yaw_vals:
+                        meta['yaw_deg'] = round(dyaw_deg, 3)
+                    return (dx_mm, dy_mm, dyaw_deg), meta
             return None, dict(reason='confirming_frames', collected=len(samples), required=self.visual_confirm_frames)
 
         if self.visual_confirm_frames > 1 and (span_s < self.visual_confirm_span_s or jitter_px > self.visual_max_jitter_px):
@@ -528,7 +636,9 @@ class ChassisFineTuner:
             confirm_mode='fine',
             jitter_px=round(jitter_px, 2),
         )
-        return (dx_mm, dy_mm, 0.0), meta
+        if yaw_vals:
+            meta['yaw_deg'] = round(dyaw_deg, 3)
+        return (dx_mm, dy_mm, dyaw_deg), meta
 
     def _compute_stack_material_delta(self, act):
         """第二轮暂存区 (107)：按前两组任务码锁定 2→1→3 号环上的物料，用圆顶椭圆中心或残弧提示对齐。"""
@@ -630,6 +740,98 @@ class ChassisFineTuner:
             extra_meta['reference_station'] = reference_station
         return self._confirm_visual_samples(samples, reference_px, extra_meta)
 
+    def _get_turntable_detector(self):
+        if self._turntable_detector is None:
+            from pi_vision.detectors.hsv_material_detector import HSVMaterialDetector
+            from pi_vision.hsv_profile import load_profile, validate_profile
+            hsv_path = self.settings.get('turntable_hsv_profile_path')
+            profile = load_profile(Path(hsv_path)) if hsv_path and Path(hsv_path).exists() else validate_profile(None)
+            self._turntable_detector = HSVMaterialDetector(center_method='centroid', profile=profile)
+        return self._turntable_detector
+
+    def _turntable_pixel_to_body_delta(self, pixel_xy, reference_px):
+        if self.turntable_mapping_matrix is not None:
+            err = np.asarray(pixel_xy, dtype=float) - np.asarray(reference_px, dtype=float)
+            radial_mm, tangent_mm = self.turntable_mapping_matrix @ err
+            raw_x, raw_y = (float(tangent_mm), float(radial_mm)) if self.vision_swap_xy else (float(radial_mm), float(tangent_mm))
+            return self.vision_sign_x * raw_x, self.vision_sign_y * raw_y
+        return self._pixel_to_body_delta(pixel_xy, reference_px)
+
+    def _snapshot_turntable_material_delta(self, act=None):
+        """原料区 102/105 粗定位：缩放回原图分辨率、按任务色过滤、锁定底部最靠中线且多帧停稳的物料，防止跟着移动/侧边物料跑偏。"""
+        now = self.clock()
+        frame = self.fetch_frame_bgr()
+        if frame is None:
+            return None, dict(reason='turntable_frame_unavailable')
+        h, w = frame.shape[:2]
+        if h <= 0 or w <= 0:
+            return None, dict(reason='turntable_frame_unavailable')
+        src_w, src_h = (tuple(self.origin_model.resolution)
+                        if self.origin_model is not None and getattr(self.origin_model, 'resolution', None)
+                        else self.turntable_source_resolution)
+        sx, sy = float(src_w) / float(w), float(src_h) / float(h)
+        materials = self._get_turntable_detector().detect(frame)
+        allowed = (act or {}).get('turntable_allowed_colors')
+        if allowed:
+            materials = [m for m in materials if int(m.color_id) in allowed]
+        if not materials:
+            if act is not None:
+                act['turntable_samples'].clear()
+            return None, dict(reason='no_turntable_material_visible', allowed_colors=sorted(allowed) if allowed else None)
+        if act is not None:
+            act['turntable_last_seen_at'] = now
+        scaled = [(m, float(m.center_x) * sx, float(m.center_y) * sy) for m in materials]
+        ref_x, ref_y = self.turntable_reference_px
+        max_y = max(py for _, _, py in scaled)
+        bottom_band = [item for item in scaled if item[2] >= max_y - self.turntable_bottom_band_px]
+        best_m, px, py = min(bottom_band, key=lambda item: (abs(item[1] - ref_x), -item[2]))
+        color_id = int(best_m.color_id)
+
+        if act is not None and self.turntable_confirm_frames > 1:
+            samples = act['turntable_samples']
+            if samples and (samples[-1][0] != color_id or math.hypot(px - samples[-1][2], py - samples[-1][3]) > 40.0):
+                samples.clear()
+            samples.append((color_id, now, px, py))
+            if len(samples) > self.turntable_confirm_frames:
+                samples.pop(0)
+            if len(samples) < self.turntable_confirm_frames:
+                return None, dict(
+                    reason='turntable_confirming_still', color_id=color_id,
+                    collected=len(samples), required=self.turntable_confirm_frames,
+                    pixel=[round(px, 2), round(py, 2)],
+                )
+            pts = np.asarray([[s[2], s[3]] for s in samples], dtype=float)
+            span_s = samples[-1][1] - samples[0][1]
+            jitter_px = float(np.ptp(pts, axis=0).max())
+            if span_s < self.turntable_confirm_span_s or jitter_px > self.turntable_max_still_jitter_px:
+                return None, dict(
+                    reason='turntable_waiting_still', color_id=color_id,
+                    span_s=round(span_s, 3), jitter_px=round(jitter_px, 2),
+                    pixel=[round(px, 2), round(py, 2)],
+                )
+            med_px = np.median(pts, axis=0)
+            px, py = float(med_px[0]), float(med_px[1])
+            confirm_meta = dict(confirm_frames=len(samples), jitter_px=round(jitter_px, 2))
+        else:
+            confirm_meta = dict(confirm_frames=1, jitter_px=0.0)
+
+        pixel = (px, py)
+        dx_mm, dy_mm = self._turntable_pixel_to_body_delta(pixel, self.turntable_reference_px)
+        meta = dict(
+            ring_source=f'turntable_snapshot_color_{color_id}',
+            selection='bottom_most_still_center',
+            scale_source='arm_mapping' if self.turntable_mapping_matrix is not None else 'origin_model',
+            frame_size=[int(w), int(h)],
+            source_size=[int(src_w), int(src_h)],
+            color_id=color_id,
+            pixel=[round(px, 2), round(py, 2)],
+            reference_px=[round(ref_x, 2), round(ref_y, 2)],
+            max_y_px=round(max_y, 2),
+            detected_count=len(materials),
+            **confirm_meta,
+        )
+        return (dx_mm, dy_mm, 0.0), meta
+
     def _compute_home_lidar_delta(self):
         template = self.home_templates.get(self.start_zone)
         if template is None:
@@ -652,7 +854,8 @@ class ChassisFineTuner:
         if act is None:
             return dict(status='skipped', reason='not_started')
         now = self.clock()
-        is_visual = act['mode'] in ('visual_ring2', 'visual_stack_material')
+        is_turntable = act['mode'] == 'visual_turntable_coarse'
+        is_visual = act['mode'] in ('visual_ring2', 'visual_stack_material', 'visual_turntable_coarse')
 
         if act['mode'] == 'visual_stack_material' and not act['stack_candidates']:
             result = dict(
@@ -676,6 +879,14 @@ class ChassisFineTuner:
                     act['observe_since'] = None
                     act['visual_samples'].clear()
                     act['last_vision_seq'] = None
+                    if is_turntable and act['turntable_coarse_moved']:
+                        result = dict(
+                            mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
+                            status='coarse_adjusted', attempts=act['attempts'], history=act['history'],
+                        )
+                        self._active = None
+                        self.emit(event='CHASSIS_FINETUNE_DONE', **result)
+                        return result
                     if act['mode'] == 'visual_stack_material':
                         act['stack_candidate_idx'] = 0
                         act['stack_candidate_since'] = None
@@ -740,19 +951,51 @@ class ChassisFineTuner:
         try:
             if act['mode'] == 'visual_ring2':
                 delta, meta = self._compute_visual_delta(act)
-                tol_mm, tol_yaw = self.visual_tolerance_mm, 999.0
+                tol_mm = self.visual_tolerance_mm
+                tol_yaw = self.visual_yaw_tolerance_deg if self.visual_yaw_enabled else 999.0
             elif act['mode'] == 'visual_stack_material':
                 delta, meta = self._compute_stack_material_delta(act)
                 tol_mm, tol_yaw = self.visual_tolerance_mm, 999.0
+            elif is_turntable:
+                delta, meta = self._snapshot_turntable_material_delta(act)
+                tol_mm, tol_yaw = self.turntable_coarse_tolerance_mm, 999.0
             else:
                 delta, meta = self._compute_home_lidar_delta()
                 tol_mm, tol_yaw = self.home_tolerance_mm, self.home_yaw_tolerance_deg
         except OSError as exc:
             delta, meta = None, dict(reason=f'sensor_unreachable:{exc}')
-            tol_mm, tol_yaw = self.visual_tolerance_mm, 999.0
+            tol_mm, tol_yaw = (self.turntable_coarse_tolerance_mm if is_turntable else self.visual_tolerance_mm), 999.0
 
         if delta is None:
-            if now - act['observe_since'] < self.observe_timeout_s:
+            waiting_still = is_turntable and str(meta.get('reason', '')).startswith('turntable_')
+            if waiting_still:
+                if now - act['observe_since'] < self.turntable_wait_still_timeout_s:
+                    return None
+            else:
+                obs_limit = self.turntable_observe_timeout_s if is_turntable else self.observe_timeout_s
+                if now - act['observe_since'] < obs_limit:
+                    return None
+            if (is_turntable and not waiting_still
+                    and meta.get('reason') == 'no_turntable_material_visible'
+                    and act['turntable_blind_steps'] < self.turntable_max_blind_steps):
+                act['turntable_blind_steps'] += 1
+                act['attempts'] += 1
+                step_y = round(self.turntable_blind_step_mm)
+                self.client.vision(
+                    act['route_id'], act['point_index'], act['work_id'],
+                    dx_mm=0, dy_mm=step_y, dyaw_deg=0.0, confidence=800,
+                )
+                act['waiting_motion'] = True
+                act['saw_phase7'] = False
+                act['sent_at'] = now
+                act['turntable_samples'].clear()
+                act['history'].append(dict(
+                    attempt=act['attempts'], dx_mm=0.0, dy_mm=float(step_y), dyaw_deg=0.0,
+                    action='turntable_blind_approach', meta=meta,
+                ))
+                self.emit(event='CHASSIS_FINETUNE_SENT', work_id=act['work_id'],
+                          attempt=act['attempts'], dx_mm=0.0, dy_mm=float(step_y), dyaw_deg=0.0,
+                          reason='turntable_blind_approach')
                 return None
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
@@ -765,10 +1008,12 @@ class ChassisFineTuner:
 
         dx_mm, dy_mm, dyaw_deg = delta
         norm_mm = math.hypot(dx_mm, dy_mm)
-        if norm_mm <= tol_mm and abs(dyaw_deg) <= tol_yaw:
+        in_tol = ((abs(dx_mm) <= self.turntable_x_deadband_mm and abs(dy_mm) <= self.turntable_y_tolerance_mm)
+                  if is_turntable else (norm_mm <= tol_mm and abs(dyaw_deg) <= tol_yaw))
+        if in_tol:
             source = str(meta.get('ring_source', ''))
             confirmed_source = source.startswith('position_') or source.startswith('material_top_face_')
-            reset = not is_visual or (self.visual_reset_odometry and confirmed_source)
+            reset = (not is_turntable) and (not is_visual or (self.visual_reset_odometry and confirmed_source))
             if reset:
                 self.client.vision(
                     act['route_id'], act['point_index'], act['work_id'],
@@ -777,15 +1022,26 @@ class ChassisFineTuner:
             act['history'].append(dict(
                 attempt=act['attempts'], dx_mm=round(dx_mm, 2), dy_mm=round(dy_mm, 2),
                 dyaw_deg=round(dyaw_deg, 2),
-                action='reset_odom_only' if reset else 'aligned_without_odom_reset', meta=meta,
+                action='reset_odom_only' if reset else ('turntable_in_range' if is_turntable else 'aligned_without_odom_reset'),
+                meta=meta,
             ))
             result = dict(
                 mode=act['mode'], work_id=act['work_id'], point_index=act['point_index'],
-                status='aligned', attempts=act['attempts'], history=act['history'],
+                status='aligned_in_range' if is_turntable else 'aligned',
+                attempts=act['attempts'], history=act['history'],
             )
             self._active = None
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
+        if is_turntable:
+            if abs(dx_mm) <= self.turntable_x_deadband_mm:
+                dx_mm = 0.0
+            if abs(dy_mm) <= self.turntable_y_tolerance_mm:
+                dy_mm = 0.0
+            cap = min(self.max_step_mm, self.turntable_max_step_mm)
+            dx_mm = max(-cap, min(cap, dx_mm))
+            dy_mm = max(-cap, min(cap, dy_mm))
+            act['turntable_coarse_moved'] = True
 
         if is_visual and act['history']:
             prev = act['history'][-1]
@@ -829,6 +1085,12 @@ class ChassisFineTuner:
             self._active = None
             self.emit(event='CHASSIS_FINETUNE_DONE', **result)
             return result
+
+        if act['mode'] == 'visual_ring2':
+            if not self.visual_yaw_enabled or abs(dyaw_deg) <= self.visual_yaw_tolerance_deg:
+                dyaw_deg = 0.0
+            else:
+                dyaw_deg = max(-self.visual_max_yaw_deg, min(self.visual_max_yaw_deg, dyaw_deg))
 
         act['attempts'] += 1
         self.client.vision(

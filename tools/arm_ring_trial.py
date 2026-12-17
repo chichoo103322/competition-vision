@@ -173,27 +173,76 @@ class FloorCalibration:
         return [0, round(yaw*300), round(reach/REACH_MM_PER_CDEG)]
 
 
+def _trailing_stable_window(samples, wanted, confirm_frames, confirm_span_s, max_jitter_px,
+                            *, allow_single_outlier=False):
+    """在 samples 尾部寻找最短满足帧数与时间跨度的连续稳定子窗口，避免 2.5s 前的旧跳变帧长期毒化确认。"""
+    n_total = len(samples)
+    if n_total < confirm_frames:
+        return None
+    last_stamp = samples[-1][0]
+    # 从最新帧向前扩展到刚好满足 confirm_frames 且 span >= confirm_span_s 的最短尾部窗口
+    start = n_total - confirm_frames
+    while start > 0 and (last_stamp - samples[start][0]) < confirm_span_s:
+        start -= 1
+    window = deque(list(samples)[start:])
+    if not confirmation_window_ready(window, confirm_frames, confirm_span_s):
+        return None
+    points = {n: np.array([p[n] for _, p in window], dtype=float) for n in wanted}
+    jitter = {n: float(np.ptp(path, axis=0).max()) for n, path in points.items()}
+    if max(jitter.values()) <= max_jitter_px:
+        return list(window), points, jitter
+
+    # 若启用单帧离群点剔除（仅在样本数 >= max(confirm_frames + 2, 5) 时）：
+    # 剔除偏离中位数最远的 1 帧后，若其余帧仍满足帧数、跨度与抖动阈值，则用内点中位数确认。
+    # 连续锯齿抖动（如每帧 ±4 px 往复）剔除 1 帧后抖动仍不降，会被继续拒收。
+    if allow_single_outlier and n_total >= max(confirm_frames + 2, 5):
+        recent = deque(list(samples)[-max(confirm_frames + 2, 5):])
+        if confirmation_window_ready(recent, confirm_frames + 1, confirm_span_s):
+            recent_list = list(recent)
+            all_pts = {n: np.array([p[n] for _, p in recent_list], dtype=float) for n in wanted}
+            meds = {n: np.median(path, axis=0) for n, path in all_pts.items()}
+            deviations = [
+                max(float(np.abs(all_pts[n][i] - meds[n]).max()) for n in wanted)
+                for i in range(len(recent_list))
+            ]
+            worst = int(np.argmax(deviations))
+            inliers = deque(item for i, item in enumerate(recent_list) if i != worst)
+            if confirmation_window_ready(inliers, confirm_frames, confirm_span_s):
+                in_pts = {n: np.array([p[n] for _, p in inliers], dtype=float) for n in wanted}
+                in_jitter = {n: float(np.ptp(path, axis=0).max()) for n, path in in_pts.items()}
+                if max(in_jitter.values()) <= max_jitter_px:
+                    return list(inliers), in_pts, in_jitter
+    return None, points, jitter
+
+
 class RingObserver:
     def __init__(self, source, size, *, confirm_frames=4, confirm_span_s=.25, poll_sleep=.04,
-                 clock=time.monotonic, sleep=time.sleep):
+                 max_jitter_px=2.0, clock=time.monotonic, sleep=time.sleep):
         self.source, self.size, self.clock, self.sleep = source, size, clock, sleep
         self.confirm_frames = int(confirm_frames)
         self.confirm_span_s = float(confirm_span_s)
         self.poll_sleep = float(poll_sleep)
+        self.max_jitter_px = float(max_jitter_px)
         self.identity = None
         self.sequence = -1
         self.acquired_at = float('-inf')
         self.span_s = None
         self.confirmation_frames = 0
         self.jitter_px = {}
+        self.used_layout_fallback = False
 
     def observe(self, wanted, *, all_rings=False, floor, health=lambda: None, timeout=25,
-                calibration_anchors=None):
+                calibration_anchors=None, layout_fallback_after_s=None):
         samples = deque()
-        deadline = self.clock()+timeout
-        next_health = self.clock()
+        two_ring_samples = deque()
+        started = self.clock()
+        deadline = started+timeout
+        next_health = started
         last_state, jitter = [], None
         last_diag = {}
+        self.used_layout_fallback = False
+        used_fallback = False
+        consecutive_misses = 0
         while self.clock() < deadline:
             if self.clock() >= next_health:
                 try:
@@ -218,6 +267,9 @@ class RingObserver:
                     or meta['capture_epoch'] != capture['epoch']
                     or stamp is None or not 0 <= self.clock()-stamp < .8):
                 samples.clear()
+                two_ring_samples.clear()
+                used_fallback = False
+                consecutive_misses = 0
             elif stamp > floor and seq is not None and seq > self.sequence:
                 self.sequence = seq
                 rings = state['rings']
@@ -225,7 +277,8 @@ class RingObserver:
                                round(r['center_x'], 2), round(r['center_y'], 2)) for r in rings]
                 ids = [r['position_id'] for r in rings if r['position_id'] is not None]
                 if all_rings:
-                    unique = (len(ids) == len(set(ids)) and len(rings) == len(ids) == 3)
+                    # 允许画面边缘（如底部线束）多出未识别数字的小杂波圆，只要 3 个真环数字唯一且齐全即可。
+                    unique = (len(ids) == len(set(ids)) == 3 and set(ids) == {1, 2, 3})
                 else:
                     unique = all(ids.count(n) == 1 for n in wanted)
                 centers = {r['position_id']: [r['center_x'], r['center_y']] for r in rings
@@ -233,26 +286,60 @@ class RingObserver:
                 if calibration_anchors is not None:
                     centers = match_calibration_rings(rings, calibration_anchors)
                     unique = bool(centers)
-                if (unique and wanted <= set(centers)
-                        and all(np.isfinite(centers[n]).all() for n in wanted)):
-                    if samples and stamp <= samples[-1][0]:
-                        samples.clear()
-                    if samples and stamp-samples[-1][0] > .8:
-                        samples.clear()
-                    samples.append((stamp, {n: centers[n] for n in wanted}))
-                    while samples and stamp-samples[0][0] > 2.5:
-                        samples.popleft()
-                    if confirmation_window_ready(samples, self.confirm_frames, self.confirm_span_s):
-                        points = {n: np.array([p[n] for _, p in samples]) for n in wanted}
-                        jitter = {n: float(np.ptp(path, axis=0).max()) for n, path in points.items()}
-                        if max(jitter.values()) <= 2:
+                matched = (unique and wanted <= set(centers)
+                           and all(np.isfinite(centers[n]).all() for n in wanted))
+                frame_fallback = False
+                is_two_ring = False
+                elapsed_s = self.clock() - started
+                if (not matched and calibration_anchors is None
+                        and layout_fallback_after_s is not None
+                        and elapsed_s >= float(layout_fallback_after_s)):
+                    inferred = _infer_three_ring_layout(rings, size=self.size)
+                    if inferred and wanted <= set(inferred):
+                        centers = inferred
+                        matched = True
+                        frame_fallback = True
+                    elif elapsed_s >= max(float(layout_fallback_after_s) + 1.5, 2.5):
+                        inferred = _infer_two_ring_layout(rings, size=self.size)
+                        if inferred and wanted <= set(inferred):
+                            centers = inferred
+                            matched = True
+                            frame_fallback = True
+                            is_two_ring = True
+                if matched:
+                    consecutive_misses = 0
+                    # 三环实测与双环线性外推存在固定透视偏置（~8~10 px），严格分队列避免混算制造伪抖动。
+                    buf = two_ring_samples if is_two_ring else samples
+                    if buf and (stamp <= buf[-1][0] or stamp - buf[-1][0] > .8):
+                        buf.clear()
+                        if not is_two_ring:
+                            used_fallback = False
+                    if not is_two_ring:
+                        used_fallback = used_fallback or frame_fallback
+                    buf.append((stamp, {n: centers[n] for n in wanted}))
+                    while buf and stamp - buf[0][0] > 2.5:
+                        buf.popleft()
+                    allow_outlier = (calibration_anchors is None and elapsed_s >= 1.5)
+                    res = _trailing_stable_window(
+                        buf, wanted, self.confirm_frames, self.confirm_span_s, self.max_jitter_px,
+                        allow_single_outlier=allow_outlier,
+                    )
+                    if res is not None:
+                        win, points, jitter = res
+                        if win is not None:
                             self.acquired_at = stamp
-                            self.confirmation_frames = len(samples)
-                            self.span_s = stamp-samples[0][0]
+                            self.confirmation_frames = len(win)
+                            self.span_s = win[-1][0] - win[0][0]
                             self.jitter_px = jitter
+                            self.used_layout_fallback = True if is_two_ring else used_fallback
                             return {n: np.median(path, axis=0) for n, path in points.items()}
                 else:
-                    samples.clear()
+                    # 偶发单帧漏检不立即清零（只要与上一有效帧间隔 <= 0.8s），连续 2 帧无效再清空。
+                    consecutive_misses += 1
+                    if consecutive_misses >= 2:
+                        samples.clear()
+                        two_ring_samples.clear()
+                        used_fallback = False
             self.sleep(self.poll_sleep)
         raise RingObservationTimeout(f'没有连续读到稳定环心 {sorted(wanted)}，'
                                      f'末帧数字/分数/坐标 {last_state}，最近确认抖动 {jitter}')
@@ -284,6 +371,108 @@ def match_calibration_rings(rings, anchors):
     return {n: points[j] for n, j in zip(ids, matches)}
 
 
+def _filter_real_ring_candidates(rings, size=None):
+    """过滤非环心、画面外无编号伪弧及明显偏小的杂波候选（如画面底部电线误检 r≈30~68px，真圆环 r≈85~115px）。"""
+    w = None if size is None else float(size[0])
+    h = None if size is None else float(size[1])
+    out = []
+    for r in rings:
+        if r.get('point_kind') != 'ring_circle_center':
+            continue
+        radius = r.get('radius')
+        if radius is not None and float(radius) < 50.0:
+            continue
+        cx, cy = r.get('center_x'), r.get('center_y')
+        if cx is None or cy is None or not (np.isfinite(cx) and np.isfinite(cy)):
+            continue
+        # 无编号的画面外伪弧（例如底部线束拟合到 y=755 > 720）直接剔除
+        if r.get('position_id') is None and w is not None and h is not None:
+            if not (0.0 <= float(cx) < w and 0.0 <= float(cy) < h):
+                continue
+        out.append(r)
+    return out
+
+
+def _score_three_ring_triplet(triplet):
+    """校验 3 个候选环是否满足共线、等距且已知编号无冲突；通过则返回 (排序分, {1:p1, 2:p2, 3:p3})。"""
+    pts = np.asarray([[r['center_x'], r['center_y']] for r in triplet], dtype=float)
+    order = np.argsort(pts[:, 0])
+    ordered_rings = [triplet[int(i)] for i in order]
+    p1, p2, p3 = pts[order[0]], pts[order[1]], pts[order[2]]
+    d12 = float(np.linalg.norm(p2 - p1))
+    d23 = float(np.linalg.norm(p3 - p2))
+    d13 = float(np.linalg.norm(p3 - p1))
+    if not (240.0 <= d12 <= 520.0 and 240.0 <= d23 <= 520.0 and d13 > 1e-6):
+        return None
+    ratio = d12 / d23
+    if not (0.75 <= ratio <= 1.33):
+        return None
+    collinear_err = abs((p3[0] - p1[0]) * (p2[1] - p1[1]) - (p3[1] - p1[1]) * (p2[0] - p1[0])) / d13
+    if collinear_err > 45.0:
+        return None
+    matched_ids = 0
+    for slot, ring in zip((1, 2, 3), ordered_rings):
+        pid = ring.get('position_id')
+        if pid is not None:
+            if int(pid) != slot:
+                return None
+            matched_ids += 1
+    # 优先选匹配数字编号多、共线残差小、左右间距更对称的三元组
+    score = (-matched_ids, collinear_err + abs(1.0 - ratio) * 100.0)
+    return score, {1: p1.tolist(), 2: p2.tolist(), 3: p3.tolist()}
+
+
+def _infer_three_ring_layout(rings, size=None):
+    """数字受阴影遮挡或画面底部出现线束杂波时的兜底：在有效环候选中挑出共线等距且编号无冲突的 1/2/3 三元组。"""
+    from itertools import combinations
+
+    valid = _filter_real_ring_candidates(rings, size=size)
+    if len(valid) < 3:
+        return {}
+    best = None
+    for triplet in combinations(valid, 3):
+        res = _score_three_ring_triplet(triplet)
+        if res is None:
+            continue
+        if best is None or res[0] < best[0]:
+            best = res
+    return {} if best is None else best[1]
+
+
+def _infer_two_ring_layout(rings, size=None):
+    """单环被反光/遮挡漏检时的二级兜底：若稳定识别出 2 个不同编号真环且间距合法，按共线等距补全缺失的第 3 环。"""
+    valid = _filter_real_ring_candidates(rings, size=size)
+    by_id = {}
+    for r in valid:
+        pid = r.get('position_id')
+        if pid in (1, 2, 3):
+            pid = int(pid)
+            if pid in by_id:
+                return {}
+            by_id[pid] = np.array([float(r['center_x']), float(r['center_y'])], dtype=float)
+    if len(by_id) != 2:
+        return {}
+    ids = tuple(sorted(by_id))
+    p_a, p_b = by_id[ids[0]], by_id[ids[1]]
+    dist = float(np.linalg.norm(p_b - p_a))
+    if ids == (1, 2):
+        if not (240.0 <= dist <= 520.0) or p_b[0] <= p_a[0]:
+            return {}
+        p3 = 2.0 * p_b - p_a
+        return {1: p_a.tolist(), 2: p_b.tolist(), 3: p3.tolist()}
+    if ids == (2, 3):
+        if not (240.0 <= dist <= 520.0) or p_b[0] <= p_a[0]:
+            return {}
+        p1 = 2.0 * p_a - p_b
+        return {1: p1.tolist(), 2: p_a.tolist(), 3: p_b.tolist()}
+    if ids == (1, 3):
+        if not (480.0 <= dist <= 1040.0) or p_b[0] <= p_a[0]:
+            return {}
+        p2 = 0.5 * (p_a + p_b)
+        return {1: p_a.tolist(), 2: p2.tolist(), 3: p_b.tolist()}
+    return {}
+
+
 def tick_after(value, previous):
     return 0 < (value-previous) % (1 << 32) < (1 << 31)
 
@@ -295,6 +484,7 @@ class RingTrial(ArmTrial):
                  max_corrections=6, radial_offset_mm=0., tangent_offset_mm=0.,
                  yaw_offset_deg=0., ring_spacing_mm=0., survey_before_place=True,
                  survey_tolerance_mm=1.5, reobserve_between_places=True,
+                 batch_observe_all=False, layout_fallback_after_s=0.6,
                  origin_model=None, save_snapshot=None, **timing):
         super().__init__(client, output, TrialTuning(tolerance_px=2), **timing)
         self.calibration, self.observer, self.lower = calibration, observer, lower
@@ -314,6 +504,8 @@ class RingTrial(ArmTrial):
         self.survey_before_place = bool(survey_before_place)
         self.survey_tolerance_mm = float(survey_tolerance_mm)
         self.reobserve_between_places = bool(reobserve_between_places)
+        self.batch_observe_all = bool(batch_observe_all)
+        self.layout_fallback_after_s = float(layout_fallback_after_s)
         self.origin_model = origin_model
         self.save_snapshot = save_snapshot
         self.follow_controller = bool(self.real_tray or self.align_tolerance_mm is not None)
@@ -706,7 +898,8 @@ class RingTrial(ArmTrial):
 
         first_pos = order[0]
         obs_first = self.observer.observe({first_pos}, all_rings=False, floor=self.clock(),
-                                          health=self.real_tray_origin_health)
+                                          health=self.real_tray_origin_health,
+                                          layout_fallback_after_s=self.layout_fallback_after_s)
         start_arm = self.real_tray_origin_health()
         if self.clock() - self.observer.acquired_at >= .8:
             raise RuntimeError(f'圆环 {first_pos} 初始观测已过期')
@@ -733,7 +926,8 @@ class RingTrial(ArmTrial):
             for idx, position in enumerate(order):
                 if idx > 0:
                     obs = self.observer.observe({position}, all_rings=False, floor=self.clock() + .15,
-                                                health=placed_photo_health, timeout=15)
+                                                health=placed_photo_health, timeout=15,
+                                                layout_fallback_after_s=self.layout_fallback_after_s)
                     arm = placed_photo_health()
                     if self.clock() - self.observer.acquired_at >= .8:
                         raise RuntimeError(f'圆环 {position} 放前观测已过期')
@@ -1093,41 +1287,66 @@ class RingTrial(ArmTrial):
                 raise RuntimeError(f'云台未停稳在可拍照高度 (state={arm["state_name"]}, z_cdeg={arm["z_cdeg"]})')
             return arm
 
+        def _predict_and_cache(position, pixel, arm_state, *, batch_observed=False):
+            horiz = [arm_state['yaw_cdeg'], arm_state['reach_cdeg']]
+            w = self.origin_model.predict_world(pixel, horizontal_cdeg=horiz)
+            t = self.origin_model.predict_target(
+                pixel,
+                horizontal_cdeg=horiz,
+                calibration=self.calibration,
+                follow_controller=self.follow_controller,
+                radial_offset_mm=self.radial_offset_mm,
+                tangent_offset_mm=self.tangent_offset_mm,
+                yaw_offset_deg=self.yaw_offset_deg,
+            )
+            points[position] = pixel
+            world[position] = w
+            targets[position] = t
+            init_targets[position] = list(t)
+            self.record('origin_ring_confirmed', position=position, work_id=work_id,
+                        pose_cdeg=[arm_state['z_cdeg'], arm_state['yaw_cdeg'], arm_state['reach_cdeg']],
+                        center_px=[round(float(v), 2) for v in pixel],
+                        world_mm=[round(float(v), 2) for v in w],
+                        target_cdeg=t, place_z_cdeg=self.place_z_cdeg,
+                        reload_z_cdeg=self.reload_z_cdeg,
+                        confirmation_frames=self.observer.confirmation_frames,
+                        jitter_px=self.observer.jitter_px,
+                        layout_fallback=self.observer.used_layout_fallback,
+                        batch_observed=batch_observed)
+            return t
+
         try:
-            for idx, position in enumerate(order):
-                expected_state = 'WAIT_VISION' if idx == 0 else 'PLACED'
-                floor = self.clock() + (0.15 if idx > 0 else 0.0)
-                obs = self.observer.observe(
-                    {position}, all_rings=False, floor=floor,
-                    health=lambda st=expected_state: photo_health(st), timeout=15,
+            if self.batch_observe_all:
+                obs_all = self.observer.observe(
+                    {1, 2, 3}, all_rings=True, floor=self.clock(),
+                    health=lambda: photo_health('WAIT_VISION'), timeout=15,
+                    layout_fallback_after_s=self.layout_fallback_after_s,
                 )
-                arm = photo_health(expected_state)
+                arm_all = photo_health('WAIT_VISION')
                 if self.clock() - self.observer.acquired_at >= 0.8:
-                    raise RuntimeError(f'圆环 {position} 观测已过期')
-                pixel = obs[position]
-                horiz = [arm['yaw_cdeg'], arm['reach_cdeg']]
-                w = self.origin_model.predict_world(pixel, horizontal_cdeg=horiz)
-                t = self.origin_model.predict_target(
-                    pixel,
-                    horizontal_cdeg=horiz,
-                    calibration=self.calibration,
-                    follow_controller=self.follow_controller,
-                    radial_offset_mm=self.radial_offset_mm,
-                    tangent_offset_mm=self.tangent_offset_mm,
-                    yaw_offset_deg=self.yaw_offset_deg,
-                )
-                points[position] = pixel
-                world[position] = w
-                targets[position] = t
-                init_targets[position] = list(t)
-                self.record('origin_ring_confirmed', position=position, work_id=work_id,
-                            pose_cdeg=[arm['z_cdeg'], arm['yaw_cdeg'], arm['reach_cdeg']],
-                            center_px=[round(float(v), 2) for v in pixel],
-                            world_mm=[round(float(v), 2) for v in w],
-                            target_cdeg=t, place_z_cdeg=self.place_z_cdeg,
-                            reload_z_cdeg=self.reload_z_cdeg,
-                            confirmation_frames=self.observer.confirmation_frames,
-                            jitter_px=self.observer.jitter_px)
+                    raise RuntimeError('三环初始批量观测已过期')
+                for pos in order:
+                    _predict_and_cache(pos, obs_all[pos], arm_all, batch_observed=True)
+
+            for idx, position in enumerate(order):
+                reobserved = False
+                if position in targets:
+                    pixel = points[position]
+                    t = targets[position]
+                else:
+                    expected_state = 'WAIT_VISION' if idx == 0 else 'PLACED'
+                    floor = self.clock() + (0.15 if idx > 0 else 0.0)
+                    obs = self.observer.observe(
+                        {position}, all_rings=False, floor=floor,
+                        health=lambda st=expected_state: photo_health(st), timeout=15,
+                        layout_fallback_after_s=self.layout_fallback_after_s,
+                    )
+                    arm = photo_health(expected_state)
+                    if self.clock() - self.observer.acquired_at >= 0.8:
+                        raise RuntimeError(f'圆环 {position} 观测已过期')
+                    pixel = obs[position]
+                    t = _predict_and_cache(position, pixel, arm, batch_observed=False)
+                    reobserved = (idx > 0)
                 placed = self.place_to_ring(position, t, tray_count)
                 tray_count = placed['tray_count']
                 item = dict(
@@ -1135,7 +1354,7 @@ class RingTrial(ArmTrial):
                     center_px=pixel.tolist(),
                     place_target_cdeg=[self.place_z_cdeg, t[1], t[2]],
                     placed_tray_count=tray_count,
-                    reobserved_before_place=(idx > 0),
+                    reobserved_before_place=reobserved,
                     reloaded=False,
                     physical_place_completed=True,
                 )
